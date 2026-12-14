@@ -838,9 +838,9 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
     metal_options.upright = mapped_options.upright;
 
     auto extractor = std::make_unique<SiftMetalFeatureExtractor>(options);
-    const int max_image_size = options.EffMaxImageSize();
-    if (!extractor->extractor_.Init(
-            metal_options, max_image_size, max_image_size)) {
+    // Allocate the aspect-aware pyramid lazily from the first image rather
+    // than eagerly reserving a square EffMaxImageSize() pyramid.
+    if (!extractor->extractor_.Init(metal_options, 1, 1)) {
       const sift_metal::StatusReport& status =
           extractor->extractor_.LastStatus();
       LogSiftMetalStatus(status);
@@ -890,33 +890,46 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
     keypoints->resize(num_features);
     for (size_t i = 0; i < num_features; ++i) {
       const sift_metal::Keypoint& keypoint = metal_result.keypoints[i];
-      (*keypoints)[i] = FeatureKeypoint(keypoint.x + 0.5f,
-                                        keypoint.y + 0.5f,
-                                        keypoint.sigma,
-                                        keypoint.orientation);
+      // SiftMetal already emits COLMAP pixel-center coordinates (+0.5px).
+      (*keypoints)[i] = FeatureKeypoint(
+          keypoint.x, keypoint.y, keypoint.sigma, keypoint.orientation);
     }
 
-    FeatureDescriptorsFloatData descriptors_float(
-        static_cast<Eigen::Index>(num_features), kSiftDescriptorDim);
-    for (size_t i = 0; i < num_features; ++i) {
-      for (int j = 0; j < kSiftDescriptorDim; ++j) {
-        descriptors_float(static_cast<Eigen::Index>(i), j) =
-            metal_result.descriptors[i * kSiftDescriptorDim + j];
-      }
-    }
-
+    // SIFTDescriptor.metal already outputs L2-normalized floats; quantize
+    // directly in-place without an intermediate matrix copy or redundant L2
+    // norm.
+    descriptors->data.resize(static_cast<Eigen::Index>(num_features),
+                             kSiftDescriptorDim);
+    descriptors->type = FeatureExtractorType::SIFT;
     if (options_.sift->normalization ==
         SiftExtractionOptions::Normalization::L2) {
-      L2NormalizeFeatureDescriptors(&descriptors_float);
+      const Eigen::Index count =
+          static_cast<Eigen::Index>(num_features * kSiftDescriptorDim);
+      const float* src = metal_result.descriptors.data();
+      uint8_t* dst = descriptors->data.data();
+      for (Eigen::Index i = 0; i < count; ++i) {
+        dst[i] = TruncateCast<float, uint8_t>(std::round(512.0f * src[i]));
+      }
     } else if (options_.sift->normalization ==
                SiftExtractionOptions::Normalization::L1_ROOT) {
-      L1RootNormalizeFeatureDescriptors(&descriptors_float);
+      for (size_t r = 0; r < num_features; ++r) {
+        const float* row =
+            metal_result.descriptors.data() + r * kSiftDescriptorDim;
+        float l1_norm = 0.0f;
+        for (int c = 0; c < kSiftDescriptorDim; ++c) {
+          l1_norm += std::abs(row[c]);
+        }
+        const float inv_l1 = l1_norm > 0.0f ? (1.0f / l1_norm) : 0.0f;
+        uint8_t* dst_row = descriptors->data.row(static_cast<Eigen::Index>(r)).data();
+        for (int c = 0; c < kSiftDescriptorDim; ++c) {
+          const float v =
+              l1_norm > 0.0f ? std::sqrt(row[c] * inv_l1) : row[c];
+          dst_row[c] = TruncateCast<float, uint8_t>(std::round(512.0f * v));
+        }
+      }
     } else {
       LOG(FATAL_THROW) << "Normalization type not supported";
     }
-
-    descriptors->data = FeatureDescriptorsToUnsignedByte(descriptors_float);
-    descriptors->type = FeatureExtractorType::SIFT;
 
     return true;
   }

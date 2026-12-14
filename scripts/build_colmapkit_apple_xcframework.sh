@@ -334,8 +334,8 @@ audit_framework() {
 
   local metallib
   metallib="$(find "$framework" -type f -name sift.metallib -print -quit)"
-  if [[ "$SIFT_METAL_ENABLED" == "ON" && -z "$metallib" ]]; then
-    echo "error: $label is missing the packaged SiftMetal library." >&2
+  if [[ -n "$metallib" ]]; then
+    echo "error: $label unexpectedly contains a sidecar sift.metallib (SiftMetal shaders are embedded offline)." >&2
     exit 1
   fi
 
@@ -347,10 +347,6 @@ audit_framework() {
   fi
   if ! cmp -s "$NOTICE_PATH" "$notices"; then
     echo "error: $label contains a noncanonical third-party notice." >&2
-    exit 1
-  fi
-  if [[ "$SIFT_METAL_ENABLED" != "ON" && -n "$metallib" ]]; then
-    echo "error: $label unexpectedly contains a SiftMetal library." >&2
     exit 1
   fi
 
@@ -370,10 +366,9 @@ audit_framework() {
     printf '\n## codesign\n'
     codesign --display --verbose=4 "$framework"
     codesign --verify --deep --strict --verbose=2 "$framework"
-    if [[ -n "$metallib" ]]; then
+    if [[ "$SIFT_METAL_ENABLED" == "ON" ]]; then
       printf '\n## SiftMetal library\n'
-      file "$metallib"
-      shasum -a 256 "$metallib"
+      printf 'embedded offline in binary (no sidecar sift.metallib)\n'
     fi
     printf '\n## license notices\n'
     shasum -a 256 "$notices"

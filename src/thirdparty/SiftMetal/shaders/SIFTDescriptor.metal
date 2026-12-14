@@ -7,163 +7,55 @@
 
 #include <metal_stdlib>
 
+#include "Common.hpp"
 #include "../include/SIFTDescriptor.h"
 
 using namespace metal;
 
 
-void normalizeFeatures(
-    int count,
-    thread float * features
-) {
-    float magnitude = 0;
-    for (int i = 0; i < count; i++) {
-        float f = features[i];
-        magnitude += (f * f);
-    }
-    if (magnitude <= 0) {
-        return;
-    }
-    const float d = 1.0 / sqrt(magnitude);
-    for (int i = 0; i < count; i++) {
-        features[i] *= d;
-    }
-}
-
-    
-void thresholdFeatures(
-    int count,
-    thread float * features,
-    float threshold
-) {
-    for (int i = 0; i < count; i++) {
-        features[i] = min(features[i], threshold);
-    }
-}
-
-    
-void copyFeatures(
-    int count,
-    thread float * features,
-    thread float * output
-) {
-    for (int i = 0; i < count; i++) {
-        output[i] = features[i];
-    }
-}
-
-    
-float wrapAngle(float angle) {
-    const float tau = 2 * M_PI_F;
-    while (angle < 0) {
-        angle += tau;
-    }
-    while (angle >= tau) {
-        angle -= tau;
-    }
-    return angle;
-}
-
-
-int offset(int x, int y, int b) {
-    const int side = SIFT_DESCRIPTOR_HISTOGRAM_WIDTH;
-    const int bins = SIFT_DESCRIPTOR_ORIENTATION_BINS;
-    return (y * side * bins) + (x * bins) + b;
-}
-
-
-void addValue(
-    thread float * patch,
-    int x,
-    int y,
-    int b,
-    float value
-) {
-    const int side = SIFT_DESCRIPTOR_HISTOGRAM_WIDTH;
-    const int bins = SIFT_DESCRIPTOR_ORIENTATION_BINS;
-    if ((x < 0) || (x >= side) || (y < 0) || (y >= side)) {
-        return;
-    }
-    if (b < 0) {
-        b += bins;
-    }
-    if (b >= bins) {
-        b -= bins;
-    }
-    patch[offset(x, y, b)] += value;
-}
-
-
-void addFeature(
-    thread float * patch,
-    float x,
-    float y,
-    float b,
-    float value
-) {
-    // Integer coordinates of the four pixels surrounding the point x, y
-    const int2 ca = int2(floor(x), floor(y));
-    const int2 cb = int2(ceil(x), floor(y));
-    const int2 cc = int2(ceil(x), ceil(y));
-    const int2 cd = int2(floor(x), ceil(y));
-    
-    // Bins surrounding the bin at index b
-    const int ba = floor(b);
-    const int bb = ceil(b);
-    
-    const float iMax = x - floor(x);
-    const float iMin = 1 - iMax;
-    const float jMax = y - floor(y);
-    const float jMin = 1 - jMax;
-    const float bMax = b - floor(b);
-    const float bMin = 1 - bMax;
-    
-    addValue(patch, ca.x, ca.y, ba, (iMin * jMin * bMin) * value);
-    addValue(patch, ca.x, ca.y, bb, (iMin * jMin * bMax) * value);
-    
-    addValue(patch, cb.x, cb.y, ba, (iMax * jMin * bMin) * value);
-    addValue(patch, cb.x, cb.y, bb, (iMax * jMin * bMax) * value);
-    
-    addValue(patch, cc.x, cc.y, ba, (iMax * jMax * bMin) * value);
-    addValue(patch, cc.x, cc.y, bb, (iMax * jMax * bMax) * value);
-    
-    addValue(patch, cd.x, cd.y, ba, (iMin * jMax * bMin) * value);
-    addValue(patch, cd.x, cd.y, bb, (iMin * jMax * bMax) * value);
-}
-
-    
+// One SIMD group (32 threads) per descriptor: two threads per spatial
+// histogram cell (cellIdx = tid >> 1, halfIdx = tid & 1). Each cell scans only
+// the tight conservative bounding box intersecting its support, merges the two
+// halves with simd_shuffle_xor, and all 32 threads run two-pass L2/root-clamp
+// normalization in parallel using simd_sum / simd_all.
 kernel void siftDescriptors(
     device SIFTDescriptorResult * results [[buffer(0)]],
     device SIFTDescriptorInput * inputs [[buffer(1)]],
-    device SIFTDescriptorParameters & parameters [[buffer(2)]],
-    texture2d_array<float, access::read> gradientTextures [[texture(0)]],
-    ushort gid [[thread_position_in_grid]]
+    constant SIFTDescriptorParameters & parameters [[buffer(2)]],
+    texture2d_array<float, access::read> gaussianTextures [[texture(0)]],
+    uint groupId [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
-   
-    const SIFTDescriptorInput input = inputs[gid];
-    SIFTDescriptorResult result;
-    result.valid = false;
-    result.keypoint = input.keypoint;
-    result.theta = input.theta;
-    for (int i = 0; i < SIFT_DESCRIPTOR_FEATURE_COUNT; i++) {
-        result.features[i] = 0;
-    }
-    
-    
-//    let image = octaves[keypoint.octave].gradientImages[keypoint.scale]
-    
-    // let delta = octave.delta
-    // let lambda = configuration.lambdaDescriptor
-    // let a = keypoint.absoluteCoordinate
+    const int d = SIFT_DESCRIPTOR_HISTOGRAM_WIDTH; // 4
+    const int bins = SIFT_DESCRIPTOR_ORIENTATION_BINS; // 8
+    const float tau = 2 * M_PI_F;
+
+    threadgroup float features[SIFT_DESCRIPTOR_FEATURE_COUNT];
+
+    const SIFTDescriptorInput input = inputs[groupId];
+
     const float px = float(input.absoluteX) / parameters.delta;
     const float py = float(input.absoluteY) / parameters.delta;
-    const int xi = int(floor(px + 0.5));
-    const int yi = int(floor(py + 0.5));
+    const int maxScale = parameters.scalesPerOctave + 2;
 
-    const int d = SIFT_DESCRIPTOR_HISTOGRAM_WIDTH;
-    const int bins = SIFT_DESCRIPTOR_ORIENTATION_BINS;
-    
-    const float tau = 2 * M_PI_F;
+    // Keep the descriptor bounds check here so descriptor sampling never
+    // reads outside the gradient source texture. All inputs are uniform
+    // across the threadgroup, so this branch is uniform.
+    const bool valid = isfinite(input.theta) &&
+                       px >= 0.0f && py >= 0.0f &&
+                       px < (float)parameters.width &&
+                       py < (float)parameters.height &&
+                       input.scale >= 0 && input.scale <= maxScale;
+    if (!valid) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.valid = 0;
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+        }
+        return;
+    }
+
     const float cosT = cos(input.theta);
     const float sinT = sin(input.theta);
     const float binsPerRadian = (float)bins / tau;
@@ -171,66 +63,183 @@ kernel void siftDescriptors(
     const float interval = (float)input.scale + input.subScale;
     const float intervals = (float)parameters.scalesPerOctave;
     const float sigma = 1.6;
-    const float scale = sigma * pow(2.0, interval / intervals); // identical to below
-    // let _sigma = keypoint.sigma / octave.delta // identical to above
+    const float scale = sigma * pow(2.0, interval / intervals);
     const float histogramWidth = 3.0 * scale; // 3.0 constant from Whess (OpenSIFT)
     const int radius = histogramWidth * sqrt(2.0) * ((float)d + 1.0) * 0.5 + 0.5;
 
-    if (xi < 0 || xi >= parameters.width || yi < 0 || yi >= parameters.height - 1) {
-        results[gid] = result;
+    const int cellIdx = int(tid >> 1);
+    const int halfIdx = int(tid & 1u);
+    const int cellX = cellIdx & 3;
+    const int cellY = cellIdx >> 2;
+
+    float localBins[SIFT_DESCRIPTOR_ORIENTATION_BINS];
+    for (int b = 0; b < bins; b++) {
+        localBins[b] = 0.0f;
+    }
+
+    const int cx = int(round(px));
+    const int cy = int(round(py));
+
+    const float rx0 = (float)cellX - 1.5f;
+    const float ry0 = (float)cellY - 1.5f;
+    const float centerDx = histogramWidth * (cosT * rx0 - sinT * ry0);
+    const float centerDy = histogramWidth * (sinT * rx0 + cosT * ry0);
+    const float halfExtent = histogramWidth * (abs(cosT) + abs(sinT)) + 1.0f;
+
+    const int minX = max(max(1, cx - radius), int(floor(px + centerDx - halfExtent)));
+    const int maxX = min(min(parameters.width - 2, cx + radius),
+                         int(ceil(px + centerDx + halfExtent)));
+    const int minY = max(max(1, cy - radius), int(floor(py + centerDy - halfExtent)));
+    const int maxY = min(min(parameters.height - 2, cy + radius),
+                         int(ceil(py + centerDy + halfExtent)));
+
+    if (minX <= maxX && minY <= maxY) {
+        const int boxW = maxX - minX + 1;
+        const int boxH = maxY - minY + 1;
+        const int boxCount = boxW * boxH;
+
+        for (int idx = halfIdx; idx < boxCount; idx += 2) {
+            const int sampleX = minX + (idx % boxW);
+            const int sampleY = minY + (idx / boxW);
+
+            const float dx = (float)sampleX - px;
+            const float dy = (float)sampleY - py;
+            const float rx = (cosT * dx + sinT * dy) / histogramWidth;
+            const float ry = (-sinT * dx + cosT * dy) / histogramWidth;
+            const float bx = rx + 1.5f;
+            const float by = ry + 1.5f;
+            if (!isfinite(bx) || !isfinite(by)) {
+                continue;
+            }
+
+            const float wx = 1.0f - abs(bx - (float)cellX);
+            const float wy = 1.0f - abs(by - (float)cellY);
+            if (wx <= 0.0f || wy <= 0.0f) {
+                continue;
+            }
+
+            const float2 g = siftGradientAt(
+                gaussianTextures, sampleX, sampleY, uint(input.scale),
+                parameters.width, parameters.height);
+            if (!all(isfinite(g)) || g.g <= 0.0f) {
+                continue;
+            }
+            // Use UBC / SiftGPU relative orientation (angle0 - angle) so
+            // descriptors match CPU TransformVLFeatToUBCFeatureDescriptors.
+            float orientation = input.theta - g.r;
+            const float magnitude = g.g;
+            while (orientation < 0) {
+                orientation += tau;
+            }
+            while (orientation >= tau) {
+                orientation -= tau;
+            }
+
+            const float bin = orientation * binsPerRadian;
+            if (!isfinite(bin)) {
+                continue;
+            }
+
+            const float exponentNumerator = rx * rx + ry * ry;
+            const float w = exp(-exponentNumerator / exponentDenominator);
+            const float value = magnitude * w;
+            if (!isfinite(value) || value <= 0.0f) {
+                continue;
+            }
+            const float wxy = wx * wy * value;
+
+            const float binFloor = floor(bin);
+            int ba = int(binFloor);
+            int bb = int(ceil(bin));
+            const float bMax = bin - binFloor;
+            const float bMin = 1.0f - bMax;
+            if (ba < 0) {
+                ba += bins;
+            }
+            if (ba >= bins) {
+                ba -= bins;
+            }
+            if (bb < 0) {
+                bb += bins;
+            }
+            if (bb >= bins) {
+                bb -= bins;
+            }
+            localBins[ba] += wxy * bMin;
+            localBins[bb] += wxy * bMax;
+        }
+    }
+
+    // Merge the two threads sharing each spatial cell.
+    for (int b = 0; b < bins; b++) {
+        const float combined =
+            localBins[b] + simd_shuffle_xor(localBins[b], 1);
+        if (halfIdx == 0) {
+            features[cellIdx * bins + b] = combined;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // All 32 threads normalize 4 elements each in parallel.
+    const uint base = tid * 4u;
+    float4 v = float4(features[base + 0],
+                      features[base + 1],
+                      features[base + 2],
+                      features[base + 3]);
+
+    if (!simd_all(all(isfinite(v)))) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
+        }
         return;
     }
 
-    // Create histograms
-    const int featureCount = d * d * bins;
-    float features[featureCount];
-    
-    for (int i = 0; i < featureCount; i++) {
-        features[i] = 0;
-    }
-
-    const int minX = max(-radius, 1 - xi);
-    const int maxX = min(+radius, parameters.width - xi - 2);
-    const int minY = max(-radius, 1 - yi);
-    const int maxY = min(+radius, parameters.height - yi - 2);
-
-    for (int dy = minY; dy <= maxY; dy++) {
-        for (int dx = minX; dx <= maxX; dx++) {
-
-            const float sampleX = float(xi + dx) - px;
-            const float sampleY = float(yi + dy) - py;
-            float rx = (sampleX * cosT + sampleY * sinT) / histogramWidth;
-            float ry = (-sampleX * sinT + sampleY * cosT) / histogramWidth;
-            float bx = rx + (float)(d / 2) - 0.5;
-            float by = ry + (float)(d / 2) - 0.5;
-            
-            float2 g = gradientTextures.read(ushort2(xi + dx, yi + dy), input.scale).rg;
-            float orientation = wrapAngle(input.theta - g.r);
-            float magnitude = g.g;
-
-            // Bin
-            float bin = orientation * binsPerRadian;
-
-            // Total contribution
-            float exponentNumerator = rx * rx + ry * ry;
-            float w = exp(-exponentNumerator / exponentDenominator);
-            float value = magnitude * w;
-            
-            addFeature(features, bx, by, bin, value);
+    float mag = simd_sum(dot(v, v));
+    if (!isfinite(mag) || !(mag > 0.0f)) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
         }
+        return;
     }
-    
-    // print("feature x=\(Int(a.x)) y=\(Int(a.y)) scale=\(scale) sigma=\(_sigma) histogramWidth=\(histogramWidth) radius=\(radius)")
-    
-    // Serialize histograms into array
-    normalizeFeatures(featureCount, features);
-    thresholdFeatures(featureCount, features, 0.2);
-    normalizeFeatures(featureCount, features);
-    copyFeatures(featureCount, features, result.features);
-    
-    result.valid = true;
-    result.keypoint = input.keypoint;
-    result.theta = input.theta;
-    
-    results[gid] = result;
+    v *= rsqrt(mag);
+    v = min(v, 0.2f);
+
+    mag = simd_sum(dot(v, v));
+    if (!isfinite(mag) || !(mag > 0.0f)) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
+        }
+        return;
+    }
+    v *= rsqrt(mag);
+
+    if (!simd_all(all(isfinite(v)))) {
+        if (tid == 0) {
+            device SIFTDescriptorResult & result = results[groupId];
+            result.keypoint = input.keypoint;
+            result.theta = input.theta;
+            result.valid = 0;
+        }
+        return;
+    }
+
+    device SIFTDescriptorResult & result = results[groupId];
+    result.features[base + 0] = v.x;
+    result.features[base + 1] = v.y;
+    result.features[base + 2] = v.z;
+    result.features[base + 3] = v.w;
+    if (tid == 0) {
+        result.keypoint = input.keypoint;
+        result.theta = input.theta;
+        result.valid = 1;
+    }
 }

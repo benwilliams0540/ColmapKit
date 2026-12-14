@@ -1773,5 +1773,72 @@ TEST(MatchGuidedSiftFeaturesGPU, SharedFocalPerPairFocal) {
   });
 }
 
+#if defined(COLMAP_SIFT_METAL_ENABLED)
+namespace {
+
+Bitmap CreateTexturedGrayscaleBitmap(int width, int height) {
+  Bitmap bitmap(width, height, /*as_rgb=*/false);
+  bitmap.Fill(BitmapColor<uint8_t>(220));
+  for (int cy = 24; cy < height - 24; cy += 32) {
+    for (int cx = 24; cx < width - 24; cx += 32) {
+      const int radius = 4 + ((cx * 7 + cy * 13) % 7);
+      const uint8_t value = static_cast<uint8_t>(20 + ((cx * 11 + cy * 17) % 100));
+      for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+          if (dx * dx + dy * dy <= radius * radius) {
+            bitmap.SetPixel(cx + dx, cy + dy, BitmapColor<uint8_t>(value));
+          }
+        }
+      }
+    }
+  }
+  return bitmap;
+}
+
+}  // namespace
+
+TEST(SiftMetalFeatureExtractor, NominalMixedSizesAndNormalizations) {
+  for (const auto normalization :
+       {SiftExtractionOptions::Normalization::L1_ROOT,
+        SiftExtractionOptions::Normalization::L2}) {
+    FeatureExtractionOptions options(FeatureExtractorType::SIFT);
+    options.use_gpu = true;
+    options.sift->use_metal = true;
+    options.sift->require_metal = true;
+    options.sift->normalization = normalization;
+    options.sift->max_num_features = 2048;
+
+    auto extractor = CreateSiftFeatureExtractor(options);
+    if (extractor == nullptr) {
+      GTEST_SKIP() << "Metal device unavailable in test environment";
+    }
+
+    // Exercise lazy aspect-aware allocation across landscape -> portrait ->
+    // smaller resize transitions using the offline-embedded metallib.
+    for (const auto& dims : std::vector<std::pair<int, int>>{
+             {320, 240}, {240, 320}, {160, 120}}) {
+      const Bitmap bitmap =
+          CreateTexturedGrayscaleBitmap(dims.first, dims.second);
+      FeatureKeypoints keypoints;
+      FeatureDescriptors descriptors;
+      ASSERT_TRUE(extractor->Extract(bitmap, &keypoints, &descriptors));
+      EXPECT_GT(keypoints.size(), 10u);
+      EXPECT_EQ(descriptors.data.rows(),
+                static_cast<Eigen::Index>(keypoints.size()));
+      EXPECT_EQ(descriptors.data.cols(), 128);
+      EXPECT_EQ(descriptors.type, FeatureExtractorType::SIFT);
+
+      for (const FeatureKeypoint& kp : keypoints) {
+        EXPECT_GE(kp.x, 0.0f);
+        EXPECT_LE(kp.x, static_cast<float>(dims.first));
+        EXPECT_GE(kp.y, 0.0f);
+        EXPECT_LE(kp.y, static_cast<float>(dims.second));
+        EXPECT_GT(kp.ComputeScale(), 0.0f);
+      }
+    }
+  }
+}
+#endif  // COLMAP_SIFT_METAL_ENABLED
+
 }  // namespace
 }  // namespace colmap

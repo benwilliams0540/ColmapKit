@@ -13,23 +13,9 @@
 using namespace metal;
 
 
-constant int kMaxPrincipalOrientations = 4;
-
-
-int wrapBin(int bin, int bins) {
-    while (bin < 0) {
-        bin += bins;
-    }
-    while (bin >= bins) {
-        bin -= bins;
-    }
-    return bin;
-}
-
-
-float orientationFromBin(float bin) {
+static float orientationFromBin(float bin) {
     const int n = SIFT_ORIENTATION_HISTOGRAM_BINS;
-    float t = (bin + 0.5) / (float)n;
+    float t = bin / (float)n;
     float tau = 2 * M_PI_F;
     float orientation = t * tau;
     if (orientation < 0) {
@@ -42,67 +28,29 @@ float orientationFromBin(float bin) {
 }
 
 
-float interpolatePeak(float h1, float h2, float h3) {
-    const float denominator = 2 * (h1 + h3 - 2 * h2);
-    if (abs(denominator) < 1e-20f) {
-        return 0;
-    }
-    return (h1 - h3) / denominator;
+static float interpolatePeak(float h1, float h2, float h3) {
+    const float denom = 2.0f * (h1 + h3 - 2.0f * h2);
+    return (abs(denom) > 1e-12f && isfinite(denom)) ? (h1 - h3) / denom : 0.0f;
 }
 
 
-void insertPrincipalOrientation(
-    float orientation,
-    float weight,
-    thread int & orientationsCount,
-    thread float * orientations,
-    thread float * orientationWeights
-) {
-    int insertIndex = orientationsCount;
-    while (insertIndex > 0 &&
-           (weight > orientationWeights[insertIndex - 1] ||
-            (weight == orientationWeights[insertIndex - 1] &&
-             orientation < orientations[insertIndex - 1]))) {
-        insertIndex -= 1;
-    }
-
-    if (insertIndex >= kMaxPrincipalOrientations) {
-        return;
-    }
-
-    const int lastIndex = min(orientationsCount, kMaxPrincipalOrientations - 1);
-    for (int i = lastIndex; i > insertIndex; i--) {
-        orientations[i] = orientations[i - 1];
-        orientationWeights[i] = orientationWeights[i - 1];
-    }
-
-    orientations[insertIndex] = orientation;
-    orientationWeights[insertIndex] = weight;
-    orientationsCount = min(orientationsCount + 1, kMaxPrincipalOrientations);
-}
-    
-    
-void getPrincipalOrientations(
-    thread float * histogram,
+static void getPrincipalOrientations(
+    threadgroup float * histogram,
     float orientationThreshold,
     thread int & orientationsCount,
-    thread float * orientations
+    device float * orientations
 ) {
     const int bins = SIFT_ORIENTATION_HISTOGRAM_BINS;
-    
-    float maximum = 0;
+
+    float maximum = INT_MIN;
     for (int i = 0; i < bins; i++) {
         maximum = max(maximum, histogram[i]);
     }
-    
+
     const float threshold = orientationThreshold * maximum;
-    
+
     orientationsCount = 0;
-    float orientationWeights[kMaxPrincipalOrientations];
-    for (int i = 0; i < kMaxPrincipalOrientations; i++) {
-        orientationWeights[i] = 0;
-    }
-    
+
     for (int i = 0; i < bins; i++) {
         float hm = histogram[((i - 1) + bins) % bins];
         float h0 = histogram[i];
@@ -110,20 +58,17 @@ void getPrincipalOrientations(
         if ((h0 > threshold) && (h0 > hm) && (h0 > hp)) {
             float offset = interpolatePeak(hm, h0, hp);
             float orientation = orientationFromBin((float)i + offset);
-            insertPrincipalOrientation(
-                orientation,
-                h0,
-                orientationsCount,
-                orientations,
-                orientationWeights
-            );
+            if (isfinite(orientation) && orientationsCount < bins) {
+                orientations[orientationsCount] = orientation;
+                orientationsCount += 1;
+            }
         }
     }
 }
 
 
-void smoothHistogram(
-    thread float * histogram,
+static void smoothHistogram(
+    threadgroup float * histogram,
     int iterations
 ) {
     const int n = SIFT_ORIENTATION_HISTOGRAM_BINS;
@@ -143,102 +88,107 @@ void smoothHistogram(
 }
 
 
-void getOrientationsHistogram(
-    texture2d_array<float, access::read> g,
-    int absoluteX,
-    int absoluteY,
-    int scale,
-    float keypointSigma,
-    float delta,
-    float lambda,
-    thread float * histogram
-) {
-    const int bins = SIFT_ORIENTATION_HISTOGRAM_BINS;
-    const float x = (float)absoluteX / delta;
-    const float y = (float)absoluteY / delta;
-    const int xi = (int)floor(x + 0.5);
-    const int yi = (int)floor(y + 0.5);
-    const float sigma = keypointSigma / delta;
-
-    const float sigmaWindow = lambda * sigma;
-    const float exponentDenominator = 2.0 * sigmaWindow * sigmaWindow;
-    const float tau = 2 * M_PI_F;
-    
-    const int radius = max((int)floor(3.0 * sigmaWindow), 1);
-    const int minX = max(-radius, -xi);
-    const int maxX = min(radius, (int)g.get_width() - 1 - xi);
-    const int minY = max(-radius, -yi);
-    const int maxY = min(radius, (int)g.get_height() - 1 - yi);
-
-    for (int j = minY; j <= maxY; j++) {
-        for (int i = minX; i <= maxX; i++) {
-            const float dx = (float)(xi + i) - x;
-            const float dy = (float)(yi + j) - y;
-            const float r2 = dx * dx + dy * dy;
-            if (r2 >= (float)(radius * radius) + 0.6) {
-                continue;
-            }
-
-            // Gaussian weighting
-            float w = exp(-r2 / exponentDenominator);
-
-            // Gradient orientation
-            float2 gradient = g.read(ushort2(xi + i, yi + j), scale).rg;
-            float orientation = gradient.x;
-            float magnitude = gradient.y;
-            
-            // Add to histogram
-            float fbin = (float)bins * orientation / tau;
-            int bin = (int)floor(fbin - 0.5);
-            float binWeight = fbin - (float)bin - 0.5;
-
-            float m = w * magnitude;
-            
-            histogram[wrapBin(bin, bins)] += (1.0 - binWeight) * m;
-            histogram[wrapBin(bin + 1, bins)] += binWeight * m;
-        }
-    }
-}
-
-
-
+// One threadgroup per keypoint. Threads accumulate directly into a compact
+// 36-bin fixed-point atomic histogram (144 bytes vs. 4.6 KB per-thread array),
+// then convert to float for smoothing and peak extraction.
 kernel void siftOrientation(
     device SIFTOrientationResult * results [[buffer(0)]],
     device SIFTOrientationKeypoint * keypoints [[buffer(1)]],
-    device SIFTOrientationParameters & parameters [[buffer(2)]],
-    texture2d_array<float, access::read> gradientTextures [[texture(0)]],
-    ushort gid [[thread_position_in_grid]]
+    constant SIFTOrientationParameters & parameters [[buffer(2)]],
+    texture2d_array<float, access::read> gaussianTextures [[texture(0)]],
+    uint groupId [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     const int bins = SIFT_ORIENTATION_HISTOGRAM_BINS;
-    const SIFTOrientationKeypoint keypoint = keypoints[gid];
-    SIFTOrientationResult result;
+    const int numThreads = SIFT_ORIENTATION_THREADS;
+
+    threadgroup atomic_uint histogramFixed[SIFT_ORIENTATION_HISTOGRAM_BINS];
+    threadgroup float histogram[SIFT_ORIENTATION_HISTOGRAM_BINS];
+
+    const SIFTOrientationKeypoint keypoint = keypoints[groupId];
+
+    for (int b = int(tid); b < bins; b += numThreads) {
+        atomic_store_explicit(&histogramFixed[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int x = round(keypoint.absoluteX / parameters.delta);
+    const int y = round(keypoint.absoluteY / parameters.delta);
+    const float sigma = keypoint.sigma / parameters.delta;
+    const float lambda = parameters.lambda;
+    const float exponentDenominator = 2.0 * lambda * lambda;
+
+    // Window radius: match SiftGPU's SAMPLE_WF(2.0) * GAUSSIAN_WF(1.5)
+    const int r = ceil(2 * lambda * sigma);
+    const int side = 2 * r + 1;
+    const int sampleCount = side * side;
+
+    for (int idx = int(tid); idx < sampleCount; idx += numThreads) {
+        const int i = (idx % side) - r;
+        const int j = (idx / side) - r;
+        const int sx = x + i;
+        const int sy = y + j;
+        if (sx < 1 || sy < 1 ||
+            sx >= parameters.width - 1 || sy >= parameters.height - 1) {
+            continue;
+        }
+
+        // Gaussian weighting
+        float u = (float)i / sigma;
+        float v = (float)j / sigma;
+        float r2 = u * u + v * v;
+        float w = exp(-r2 / exponentDenominator);
+
+        // Gradient orientation, computed on the fly from the
+        // Gaussian scale-space image.
+        float2 gradient = siftGradientAt(
+            gaussianTextures, sx, sy, uint(keypoint.scale),
+            parameters.width, parameters.height);
+        float orientation = gradient.x;
+        if (orientation < 0.0f) {
+            orientation += 2.0f * M_PI_F;
+        }
+        float magnitude = gradient.y;
+
+        // Add to histogram
+        float t = orientation / (2 * M_PI_F);
+        int bin = int(round(t * (float)bins));
+        if (bin < 0) {
+            bin += bins;
+        }
+        if (bin >= bins) {
+            bin -= bins;
+        }
+
+        const uint fixedVal = uint(
+            clamp(round(w * magnitude * 65536.0f), 0.0f, 655360.0f));
+        atomic_fetch_add_explicit(&histogramFixed[bin], fixedVal,
+                                  memory_order_relaxed);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int b = int(tid); b < bins; b += numThreads) {
+        histogram[b] = float(atomic_load_explicit(&histogramFixed[b],
+                                                  memory_order_relaxed)) *
+                       (1.0f / 65536.0f);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Smoothing and peak extraction touch only 36 bins; run them serially.
+    if (tid != 0) {
+        return;
+    }
+    smoothHistogram(histogram, 2);
+    device SIFTOrientationResult & result = results[groupId];
     result.keypoint = keypoint.index;
-    result.count = 0;
-    for (int i = 0; i < bins; i++) {
-        result.orientations[i] = 0;
-    }
-    
-    float histogram[bins];
-    for (int i = 0; i < bins; i++) {
-        histogram[i] = 0;
-    }
-    
-    getOrientationsHistogram(
-        gradientTextures,
-        keypoint.absoluteX,
-        keypoint.absoluteY,
-        keypoint.scale,
-        keypoint.sigma,
-        parameters.delta,
-        parameters.lambda,
-        histogram
-    );
-    smoothHistogram(histogram, 6);
+    int count = 0;
     getPrincipalOrientations(
         histogram,
         parameters.orientationThreshold,
-        result.count,
+        count,
         result.orientations
     );
-    results[gid] = result;
+    result.count = count;
 }

@@ -14,6 +14,9 @@
 #define SIFT_DESCRIPTOR_HISTOGRAM_WIDTH 4
 #define SIFT_DESCRIPTOR_ORIENTATION_BINS 8
 #define SIFT_DESCRIPTOR_FEATURE_COUNT 128
+// Threads per descriptor threadgroup in the siftDescriptors kernel: one full
+// Apple SIMD group (two threads per spatial histogram cell).
+#define SIFT_DESCRIPTOR_THREADS 32
 
 
 struct SIFTDescriptorParameters {
@@ -26,8 +29,8 @@ struct SIFTDescriptorParameters {
 
 struct SIFTDescriptorInput {
     int32_t keypoint;
-    int32_t absoluteX;
-    int32_t absoluteY;
+    float absoluteX;
+    float absoluteY;
     int32_t scale;
     float subScale;
     float theta;

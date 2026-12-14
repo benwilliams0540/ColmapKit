@@ -3,9 +3,13 @@ set(FOLDER_NAME "thirdparty/SiftMetal")
 set(SIFT_METAL_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(SIFT_METAL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set(SIFT_METAL_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/sift.metallib")
+set(SIFT_METAL_LIBRARY_DATA_CC
+    "${CMAKE_CURRENT_BINARY_DIR}/sift_metal_library_data.cc")
 set(SIFT_METAL_MODULE_CACHE_DIR "${CMAKE_CURRENT_BINARY_DIR}/metal-module-cache")
 
-set(SIFT_METAL_COMPILE_FLAGS)
+# Disable fast-math so isfinite() and NaN/zero-denominator guards in SIFT
+# interpolation, orientation, and descriptor shaders behave identically to IEEE.
+set(SIFT_METAL_COMPILE_FLAGS -fno-fast-math)
 if(CMAKE_OSX_DEPLOYMENT_TARGET)
     if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         if(CMAKE_OSX_SYSROOT MATCHES "iPhoneSimulator")
@@ -73,14 +77,11 @@ endif()
 
 set(METAL_SHADERS
     ${SIFT_METAL_SHADER_DIR}/BilinearUpScale.metal
-    ${SIFT_METAL_SHADER_DIR}/ConvertSRGBToGrayscale.metal
     ${SIFT_METAL_SHADER_DIR}/Convolution.metal
     ${SIFT_METAL_SHADER_DIR}/ConvolutionSeries.metal
     ${SIFT_METAL_SHADER_DIR}/NearestNeighborDownScale.metal
-    ${SIFT_METAL_SHADER_DIR}/NearestNeighborUpScale.metal
     ${SIFT_METAL_SHADER_DIR}/SIFTDescriptor.metal
     ${SIFT_METAL_SHADER_DIR}/SIFTExtrema.metal
-    ${SIFT_METAL_SHADER_DIR}/SIFTGradient.metal
     ${SIFT_METAL_SHADER_DIR}/SIFTInterpolate.metal
     ${SIFT_METAL_SHADER_DIR}/SIFTOrientation.metal
     ${SIFT_METAL_SHADER_DIR}/Subtract.metal
@@ -90,6 +91,7 @@ set(METAL_SHADER_HEADERS
     ${SIFT_METAL_SHADER_DIR}/Common.hpp
     ${SIFT_METAL_INCLUDE_DIR}/ConvolutionSeries.h
     ${SIFT_METAL_INCLUDE_DIR}/NearestNeighbor.h
+    ${SIFT_METAL_INCLUDE_DIR}/SeedStage.h
     ${SIFT_METAL_INCLUDE_DIR}/SIFTDescriptor.h
     ${SIFT_METAL_INCLUDE_DIR}/SIFTExtrema.h
     ${SIFT_METAL_INCLUDE_DIR}/SIFTInterpolate.h
@@ -128,7 +130,23 @@ add_custom_command(
     VERBATIM
 )
 
-add_custom_target(colmap_sift_metal_metallib DEPENDS ${SIFT_METAL_METALLIB})
+# Embed the linked metallib offline as a C++ byte array so macOS, iOS,
+# Simulator XCFrameworks, and CLI tools need no sidecar sift.metallib file.
+add_custom_command(
+    OUTPUT ${SIFT_METAL_LIBRARY_DATA_CC}
+    COMMAND ${CMAKE_COMMAND}
+        -DINPUT_FILE=${SIFT_METAL_METALLIB}
+        -DOUTPUT_FILE=${SIFT_METAL_LIBRARY_DATA_CC}
+        -DSYMBOL=kSiftMetalLibraryData
+        -DNAMESPACE=sift_metal
+        -P ${CMAKE_SOURCE_DIR}/cmake/EmbedBinary.cmake
+    DEPENDS ${SIFT_METAL_METALLIB} ${CMAKE_SOURCE_DIR}/cmake/EmbedBinary.cmake
+    COMMENT "Embedding sift.metallib into sift_metal_library_data.cc"
+    VERBATIM
+)
+
+add_custom_target(colmap_sift_metal_metallib
+    DEPENDS ${SIFT_METAL_METALLIB} ${SIFT_METAL_LIBRARY_DATA_CC})
 set_property(GLOBAL PROPERTY COLMAP_SIFT_METAL_METALLIB
              "${SIFT_METAL_METALLIB}")
 
@@ -137,6 +155,7 @@ COLMAP_ADD_LIBRARY(
     SRCS
         SiftMetal.mm
         SiftMetal.h
+        ${SIFT_METAL_LIBRARY_DATA_CC}
     PUBLIC_LINK_LIBS
         ${COLMAP_METAL_LIBRARIES}
 )
@@ -149,13 +168,6 @@ target_include_directories(colmap_sift_metal PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
-target_compile_definitions(colmap_sift_metal PRIVATE
-    SIFT_METAL_BUILD_METALLIB_PATH="${SIFT_METAL_METALLIB}"
-)
-
 set_source_files_properties(SiftMetal.mm PROPERTIES
     COMPILE_OPTIONS "-fobjc-arc"
 )
-
-install(FILES ${SIFT_METAL_METALLIB}
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/colmap/metal)

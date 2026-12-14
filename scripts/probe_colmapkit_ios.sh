@@ -254,12 +254,8 @@ audit_framework() {
     append_summary "- $label audit: failed (framework bundle is incomplete)"
     return 1
   fi
-  if [[ "$SIFT_METAL_ENABLED" == "ON" && -z "$metallib" ]]; then
-    append_summary "- $label audit: failed (packaged sift.metallib is missing)"
-    return 1
-  fi
-  if [[ "$SIFT_METAL_ENABLED" != "ON" && -n "$metallib" ]]; then
-    append_summary "- $label audit: failed (unexpected sift.metallib)"
+  if [[ -n "$metallib" ]]; then
+    append_summary "- $label audit: failed (unexpected sidecar sift.metallib; SiftMetal shaders are embedded offline)"
     return 1
   fi
 
@@ -357,10 +353,9 @@ audit_framework() {
     printf '%s\n\n' "$build_output"
     printf '%s\n\n' "$linkage_output"
     printf '%s\n' "$symbols_output"
-    if [[ -n "$metallib" ]]; then
+    if [[ "$SIFT_METAL_ENABLED" == "ON" ]]; then
       printf '\nSiftMetal library:\n'
-      file "$metallib"
-      shasum -a 256 "$metallib"
+      printf 'embedded offline in binary (no sidecar sift.metallib)\n'
     fi
   } >> "$PACKAGE_ROOT/framework-audit.txt"
 

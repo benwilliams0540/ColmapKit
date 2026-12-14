@@ -1,178 +1,51 @@
 // SiftMetal.mm - Metal-accelerated SIFT feature extraction.
-// Objective-C++ port of SIFTMetal Swift library by Luke Van In.
-
-#include "SiftMetal.h"
+// Objective-C++ port of SIFTMetal Swift library by Luke Van In, incorporating
+// the cross-octave batching, simdgroup descriptor, safe-math, and lazy
+// aspect-aware pyramid improvements from lanxinger/colmap-metal@fa505557,
+// with offline-embedded metallib loading.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
+
+#include "SiftMetal.h"
 
 // Shared C headers for Metal shader parameter structs.
-#include <algorithm>
-#include <cassert>
-#include <cmath>
-#include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <limits>
-#include <numeric>
-#include <sstream>
-#include <string>
-#include <utility>
-#include <vector>
-
 #include "include/ConvolutionSeries.h"
 #include "include/NearestNeighbor.h"
 #include "include/SIFTDescriptor.h"
 #include "include/SIFTExtrema.h"
 #include "include/SIFTInterpolate.h"
 #include "include/SIFTOrientation.h"
-#include <dlfcn.h>
-#include <mach-o/dyld.h>
+#include "include/SeedStage.h"
 
-// Build-tree path to compiled metallib is set by CMake and used as one of
-// several runtime candidates. Installed builds are resolved relative to the
-// executable or application bundle below.
-#ifndef SIFT_METAL_BUILD_METALLIB_PATH
-#define SIFT_METAL_BUILD_METALLIB_PATH ""
-#endif
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace sift_metal {
 
-static constexpr int kMinExtremaCapacity = 4096;
-static constexpr int kMaxExtremaCapacity = 1 << 20;
-static constexpr int kMaxExtremaThreadgroupSize = 1024;
+extern const unsigned char kSiftMetalLibraryData[];
+extern const size_t kSiftMetalLibraryDataSize;
+
+static constexpr int kMinExtremaCapacity = 65536;
 static constexpr int kMinKeypointCapacity = 4096;
 static constexpr int kMinDescriptorCapacity = 8192;
-static constexpr int kMaxDescriptorCapacity = 1 << 16;
-static constexpr int64_t kExtremaFeatureMultiplier = 8;
-static constexpr int64_t kExtremaGridCellsPerCandidate = 256;
-
-static std::string NSStringToString(NSString* string) {
-  if (string == nil) return std::string();
-  const char* utf8 = [string UTF8String];
-  return utf8 == nullptr ? std::string() : std::string(utf8);
-}
 
 static std::string NSErrorToString(NSError* error) {
-  if (error == nil) return std::string();
-  std::ostringstream stream;
-  stream << NSStringToString([error domain]) << "(" << [error code] << ")";
-  const std::string description = NSStringToString([error localizedDescription]);
-  if (!description.empty()) {
-    stream << ": " << description;
+  if (!error) {
+    return "";
   }
-  const std::string failure_reason = NSStringToString([error localizedFailureReason]);
-  if (!failure_reason.empty()) {
-    stream << " reason=" << failure_reason;
-  }
-  const std::string recovery_suggestion = NSStringToString([error localizedRecoverySuggestion]);
-  if (!recovery_suggestion.empty()) {
-    stream << " suggestion=" << recovery_suggestion;
-  }
-  return stream.str();
-}
-
-static const char* StatusSeverityName(StatusSeverity severity) {
-  switch (severity) {
-    case StatusSeverity::kInfo:
-      return "info";
-    case StatusSeverity::kWarning:
-      return "warning";
-    case StatusSeverity::kError:
-      return "error";
-  }
-  return "unknown";
-}
-
-static const char* CommandBufferStatusName(MTLCommandBufferStatus status) {
-  switch (status) {
-    case MTLCommandBufferStatusNotEnqueued:
-      return "not_enqueued";
-    case MTLCommandBufferStatusEnqueued:
-      return "enqueued";
-    case MTLCommandBufferStatusCommitted:
-      return "committed";
-    case MTLCommandBufferStatusScheduled:
-      return "scheduled";
-    case MTLCommandBufferStatusCompleted:
-      return "completed";
-    case MTLCommandBufferStatusError:
-      return "error";
-  }
-  return "unknown";
-}
-
-static bool FileExists(const std::string& path) {
-  if (path.empty()) return false;
-  return [[NSFileManager defaultManager]
-      fileExistsAtPath:[NSString stringWithUTF8String:path.c_str()]];
-}
-
-static void AppendPath(std::vector<std::string>* paths, NSString* path) {
-  if (path != nil) {
-    paths->push_back(NSStringToString(path));
-  }
-}
-
-static std::vector<std::string> MetallibCandidatePaths() {
-  std::vector<std::string> paths;
-
-  if (const char* path = std::getenv("COLMAP_SIFT_METAL_METALLIB")) {
-    paths.emplace_back(path);
-  }
-  if (const char* path = std::getenv("COLMAP_SIFT_METAL_METALLIB_PATH")) {
-    paths.emplace_back(path);
-  }
-
-  if (NSBundle* bundle = [NSBundle mainBundle]) {
-    if (NSString* resourcePath = [bundle resourcePath]) {
-      AppendPath(&paths, [resourcePath stringByAppendingPathComponent:@"sift.metallib"]);
-      AppendPath(&paths,
-                 [resourcePath stringByAppendingPathComponent:@"../Resources/sift.metallib"]);
-      AppendPath(
-          &paths,
-          [resourcePath stringByAppendingPathComponent:@"../share/colmap/metal/sift.metallib"]);
-    }
-  }
-
-  Dl_info image_info = {};
-  if (dladdr(reinterpret_cast<const void*>(&MetallibCandidatePaths),
-             &image_info) != 0 &&
-      image_info.dli_fname != nullptr) {
-    NSString* imagePath = [[NSFileManager defaultManager]
-        stringWithFileSystemRepresentation:image_info.dli_fname
-                                    length:std::strlen(image_info.dli_fname)];
-    NSString* imageDir = [imagePath stringByDeletingLastPathComponent];
-    AppendPath(&paths,
-               [imageDir stringByAppendingPathComponent:@"sift.metallib"]);
-    AppendPath(
-        &paths,
-        [imageDir stringByAppendingPathComponent:@"Resources/sift.metallib"]);
-    AppendPath(
-        &paths,
-        [imageDir stringByAppendingPathComponent:@"../Resources/sift.metallib"]);
-  }
-
-  uint32_t executable_path_size = 0;
-  _NSGetExecutablePath(nullptr, &executable_path_size);
-  std::vector<char> executable_path(executable_path_size + 1, '\0');
-  if (_NSGetExecutablePath(executable_path.data(), &executable_path_size) == 0) {
-    NSString* executablePath = [[NSFileManager defaultManager]
-        stringWithFileSystemRepresentation:executable_path.data()
-                                    length:std::strlen(executable_path.data())];
-    NSString* executableDir = [executablePath stringByDeletingLastPathComponent];
-    AppendPath(&paths, [executableDir stringByAppendingPathComponent:@"sift.metallib"]);
-    AppendPath(
-        &paths,
-        [executableDir stringByAppendingPathComponent:@"../share/colmap/metal/sift.metallib"]);
-    AppendPath(&paths, [executableDir stringByAppendingPathComponent:@"../lib/sift.metallib"]);
-  }
-
-  paths.emplace_back(SIFT_METAL_BUILD_METALLIB_PATH);
-
-  paths.erase(std::remove(paths.begin(), paths.end(), std::string()), paths.end());
-  paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-  return paths;
+  NSString* desc = error.localizedDescription;
+  return desc ? std::string(desc.UTF8String) : "unknown Metal error";
 }
 
 // ---------------------------------------------------------------------------
@@ -189,244 +62,111 @@ static std::vector<float> GaussianWeights(float sigma) {
     weights[k + radius] = w;
     sum += w;
   }
-  for (auto& w : weights) w /= sum;
+  for (auto& w : weights) {
+    w /= sum;
+  }
   return weights;
 }
 
-static int64_t ExtremaSearchSpaceSize(int w, int h, int num_scales) {
-  if (w <= 2 || h <= 2 || num_scales <= 0) return 0;
-  return static_cast<int64_t>(w - 2) * static_cast<int64_t>(h - 2) *
-         static_cast<int64_t>(num_scales);
-}
-
-static uint32_t ComputeExtremaCapacity(const Options& options, int64_t search_space_size) {
-  if (search_space_size <= 0) return 0;
-
-  const int64_t requested_features =
-      options.max_num_features > 0 ? options.max_num_features : kMinDescriptorCapacity;
-  const int64_t option_scaled_capacity =
-      std::max<int64_t>(kMinExtremaCapacity,
-                        requested_features * kExtremaFeatureMultiplier);
-  const int64_t image_scaled_capacity =
-      std::max<int64_t>(kMinExtremaCapacity,
-                        search_space_size / kExtremaGridCellsPerCandidate);
-  const int64_t capacity = std::min<int64_t>(
-      {search_space_size,
-       kMaxExtremaCapacity,
-       std::max(option_scaled_capacity, image_scaled_capacity)});
-  return static_cast<uint32_t>(
-      std::min<int64_t>(capacity, std::numeric_limits<uint32_t>::max()));
-}
-
-static uint32_t ComputeKeypointCapacity(const uint32_t extrema_capacity) {
-  return static_cast<uint32_t>(
-      std::max<int64_t>(kMinKeypointCapacity, extrema_capacity));
-}
-
-static uint32_t ComputeDescriptorCapacity(const Options& options,
-                                          const uint32_t keypoint_capacity) {
-  const int64_t max_orientations =
-      options.upright ? 1 : std::max<int64_t>(1, options.max_num_orientations);
-  const int64_t capacity =
-      std::max<int64_t>(kMinDescriptorCapacity, keypoint_capacity * max_orientations);
-  return static_cast<uint32_t>(
-      std::min<int64_t>(capacity, kMaxDescriptorCapacity));
-}
-
 // ---------------------------------------------------------------------------
-// Octave: manages textures and pipelines for one octave of the pyramid.
+// Octave: manages textures and buffers for one octave of the pyramid.
 // ---------------------------------------------------------------------------
 struct Octave {
-  int o;                      // octave index
-  float delta;                // sampling distance
-  int width, height;          // dimensions at this octave
-  int num_scales;             // scales per octave (typically 3)
+  int o = 0;           // octave index
+  float delta = 0.0f;  // sampling distance
+  // Logical dimensions of the current image at this octave. Textures are
+  // reused while the current image fits within the bounded pixel capacity.
+  int width = 0, height = 0;
+  int num_scales = 0;  // scales per octave (typically 3)
   std::vector<float> sigmas;  // sigma values for each gaussian
 
-  id<MTLTexture> gaussianTextures;    // 2DArray [num_scales+3]
-  id<MTLTexture> differenceTextures;  // 2DArray [num_scales+2]
-  id<MTLTexture> gradientTextures;    // 2DArray, rg32Float
+  id<MTLTexture> gaussianTextures = nil;    // 2DArray [num_scales+3]
+  id<MTLTexture> differenceTextures = nil;  // 2DArray [num_scales+2]
+  id<MTLBuffer> downscaleParamsBuffer = nil;
 
   // Buffers for extrema detection
-  id<MTLBuffer> extremaOutputBuffer;
-  id<MTLBuffer> extremaIndexBuffer;
-  id<MTLBuffer> extremaParamsBuffer;
-  uint32_t extrema_capacity = 0;
-  uint32_t extrema_linear_count = 0;
-  uint32_t keypoint_capacity = 0;
-  uint32_t descriptor_capacity = 0;
+  id<MTLBuffer> extremaOutputBuffer = nil;
+  id<MTLBuffer> extremaIndexBuffer = nil;
+  id<MTLBuffer> extremaParamsBuffer = nil;
 
   // Buffers for interpolation
-  id<MTLBuffer> interpolateInputBuffer;
-  id<MTLBuffer> interpolateOutputBuffer;
-  id<MTLBuffer> interpolateParamsBuffer;
+  id<MTLBuffer> interpolateOutputBuffer = nil;
+  id<MTLBuffer> interpolateParamsBuffer = nil;
 
   // Buffers for orientation
-  id<MTLBuffer> orientationInputBuffer;
-  id<MTLBuffer> orientationOutputBuffer;
-  id<MTLBuffer> orientationParamsBuffer;
+  id<MTLBuffer> orientationInputBuffer = nil;
+  id<MTLBuffer> orientationOutputBuffer = nil;
+  id<MTLBuffer> orientationParamsBuffer = nil;
 
   // Buffers for descriptors
-  id<MTLBuffer> descriptorInputBuffer;
-  id<MTLBuffer> descriptorOutputBuffer;
-  id<MTLBuffer> descriptorParamsBuffer;
+  id<MTLBuffer> descriptorInputBuffer = nil;
+  id<MTLBuffer> descriptorOutputBuffer = nil;
+  id<MTLBuffer> descriptorParamsBuffer = nil;
 
   // Convolution kernel weights buffers for Gaussian series blur
   struct ConvPair {
-    id<MTLBuffer> paramsX;
-    id<MTLBuffer> paramsY;
+    id<MTLBuffer> paramsX = nil;
+    id<MTLBuffer> paramsY = nil;
   };
   std::vector<ConvPair> convPairs;
-  id<MTLTexture> convWorkTexture;  // private storage 2DArray[1]
+  id<MTLTexture> convWorkTexture = nil;  // private storage 2DArray[1]
 };
 
-// ---------------------------------------------------------------------------
-// SiftMetalExtractorImpl
-// ---------------------------------------------------------------------------
-class SiftMetalExtractorImpl {
- public:
-  bool Init(const Options& opts, int max_w, int max_h);
-  bool Extract(const uint8_t* data, int w, int h, ExtractResult* result);
-  const StatusReport& LastStatus() const { return last_status_; }
-
- private:
-  bool EnsureImageLayout(int w, int h);
-  bool SetupOctaves(int w, int h);
-  bool SetupOctave(Octave& oct,
-                   int o,
-                   float delta,
-                   int w,
-                   int h,
-                   int num_scales,
-                   const std::vector<float>& sigmas);
-  void ResetStatus(const std::string& stage);
-  void AddStatusMessage(StatusSeverity severity,
-                        const std::string& stage,
-                        const std::string& message,
-                        const std::string& detail = std::string());
-  void RecordCapacityDrop(const std::string& stage,
-                          const std::string& resource,
-                          int64_t dropped,
-                          int64_t capacity,
-                          int64_t observed);
-  bool WaitForCommandBuffer(id<MTLCommandBuffer> cb, const std::string& stage);
-
-  // Pipeline encoding helpers
-  void EncodeGrayscaleUpload(id<MTLCommandBuffer> cb, int w, int h);
-  void EncodeSeedTexture(id<MTLCommandBuffer> cb);
-  bool EncodeOctave(id<MTLCommandBuffer> cb,
-                    Octave& oct,
-                    id<MTLTexture> inputTexture,
-                    bool inputIs2D);
-  void EncodeGaussianSeries(id<MTLCommandBuffer> cb, Octave& oct);
-  void EncodeDifferences(id<MTLCommandBuffer> cb, Octave& oct);
-  void EncodeGradients(id<MTLCommandBuffer> cb, Octave& oct);
-  void EncodeExtrema(id<MTLCommandBuffer> cb,
-                     Octave& oct,
-                     uint32_t output_capacity,
-                     uint32_t linear_start,
-                     uint32_t linear_end);
-
-  // Per-octave extraction
-  int ReadExtremaCount(Octave& oct);
-  bool CountExtremaInRange(Octave& oct, uint32_t linear_end, uint32_t* count);
-  int CompactExtremaDeterministically(Octave& oct, uint32_t target_count);
-  void SortExtrema(Octave& oct, int count);
-  int InterpolateKeypoints(Octave& oct, int extrema_count);
-  bool ComputeOrientations(Octave& oct,
-                           const std::vector<Keypoint>& keypoints,
-                           std::vector<std::pair<int, float>>& oriented);
-  bool ComputeDescriptors(Octave& oct,
-                          const std::vector<Keypoint>& keypoints,
-                          const std::vector<std::pair<int, float>>& oriented,
-                          ExtractResult* result);
-
-  // Metal objects
-  id<MTLDevice> device_;
-  id<MTLCommandQueue> commandQueue_;
-  id<MTLLibrary> library_;
-
-  // Compute pipelines
-  id<MTLComputePipelineState> bilinearUpScalePipeline_;
-  id<MTLComputePipelineState> nearestNeighborDownScalePipeline_;
-  id<MTLComputePipelineState> convolutionXPipeline_;
-  id<MTLComputePipelineState> convolutionYPipeline_;
-  id<MTLComputePipelineState> convolutionSeriesXPipeline_;
-  id<MTLComputePipelineState> convolutionSeriesYPipeline_;
-  id<MTLComputePipelineState> subtractPipeline_;
-  id<MTLComputePipelineState> siftGradientPipeline_;
-  id<MTLComputePipelineState> siftExtremaListPipeline_;
-  id<MTLComputePipelineState> siftInterpolatePipeline_;
-  id<MTLComputePipelineState> siftOrientationPipeline_;
-  id<MTLComputePipelineState> siftDescriptorsPipeline_;
-
-  // Seed textures
-  id<MTLTexture> luminosityTexture_;    // R32Float, input size
-  id<MTLTexture> scaledTexture_;        // R32Float, seed size (2x)
-  id<MTLTexture> seedTexture_;          // R32Float, seed size (2x)
-  id<MTLTexture> seedConvWorkTexture_;  // R32Float, seed size, private
-
-  // Seed Gaussian blur convolution buffers
-  id<MTLBuffer> seedConvWeightsBuffer_;
-  id<MTLBuffer> seedConvParamsBuffer_;
-
-  // Octaves
-  std::vector<Octave> octaves_;
-
-  // Options
-  Options options_;
-  float sigma_min_ = 0.8f;
-  float delta_min_ = 0.5f;
-  float sigma_input_ = 0.5f;
-  int input_w_ = 0, input_h_ = 0;
-  int seed_w_ = 0, seed_h_ = 0;
-
-  // Upload buffer
-  id<MTLBuffer> uploadBuffer_;
-
-  StatusReport last_status_;
+struct DetectedKeypoint {
+  Keypoint keypoint;
+  int scale = 0;
+  float sub_scale = 0.0f;
 };
 
-// ---------------------------------------------------------------------------
-// Pipeline creation helper
-// ---------------------------------------------------------------------------
-static id<MTLComputePipelineState> MakePipeline(id<MTLDevice> device,
-                                                id<MTLLibrary> library,
-                                                const char* name,
-                                                std::string* error_detail) {
-  if (error_detail != nullptr) error_detail->clear();
-  NSString* nsName = [NSString stringWithUTF8String:name];
-  id<MTLFunction> func = [library newFunctionWithName:nsName];
-  if (!func) {
-    if (error_detail != nullptr) {
-      *error_detail = "Metal function not found in loaded library";
-    }
-    return nil;
+static bool OctaveResourcesReady(const Octave& oct) {
+  if (!oct.gaussianTextures || !oct.differenceTextures ||
+      !oct.downscaleParamsBuffer || !oct.convWorkTexture ||
+      !oct.extremaOutputBuffer || !oct.extremaIndexBuffer ||
+      !oct.extremaParamsBuffer || !oct.interpolateOutputBuffer ||
+      !oct.interpolateParamsBuffer || !oct.orientationInputBuffer ||
+      !oct.orientationOutputBuffer || !oct.orientationParamsBuffer ||
+      !oct.descriptorInputBuffer || !oct.descriptorOutputBuffer ||
+      !oct.descriptorParamsBuffer) {
+    return false;
   }
-  NSError* error = nil;
-  id<MTLComputePipelineState> ps = [device newComputePipelineStateWithFunction:func error:&error];
-  if (!ps && error_detail != nullptr) {
-    *error_detail = NSErrorToString(error);
-    if (error_detail->empty()) {
-      *error_detail = "Metal did not return a pipeline state or NSError";
+  for (const auto& pair : oct.convPairs) {
+    if (!pair.paramsX || !pair.paramsY) {
+      return false;
     }
   }
-  return ps;
+  return true;
 }
 
-static id<MTLTexture> MakeTexture2D(
-    id<MTLDevice> device, int w, int h, MTLPixelFormat fmt, MTLStorageMode storage) {
-  MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:w
-                                                                                 height:h
-                                                                              mipmapped:NO];
+static bool OctavesResourcesReady(const std::vector<Octave>& octaves) {
+  for (const auto& oct : octaves) {
+    if (!OctaveResourcesReady(oct)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static id<MTLTexture> MakeTexture2D(id<MTLDevice> device,
+                                    int w,
+                                    int h,
+                                    MTLPixelFormat fmt,
+                                    MTLStorageMode storage) {
+  MTLTextureDescriptor* desc =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                         width:w
+                                                        height:h
+                                                     mipmapped:NO];
   desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
   desc.storageMode = storage;
   return [device newTextureWithDescriptor:desc];
 }
 
-static id<MTLTexture> MakeTexture2DArray(
-    id<MTLDevice> device, int w, int h, int arrayLen, MTLPixelFormat fmt, MTLStorageMode storage) {
+static id<MTLTexture> MakeTexture2DArray(id<MTLDevice> device,
+                                         int w,
+                                         int h,
+                                         int arrayLen,
+                                         MTLPixelFormat fmt,
+                                         MTLStorageMode storage) {
   MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
   desc.textureType = MTLTextureType2DArray;
   desc.pixelFormat = fmt;
@@ -439,268 +179,416 @@ static id<MTLTexture> MakeTexture2DArray(
   return [device newTextureWithDescriptor:desc];
 }
 
+// ---------------------------------------------------------------------------
+// SiftMetalExtractorImpl
+// ---------------------------------------------------------------------------
+class SiftMetalExtractorImpl {
+ public:
+  bool Init(const Options& opts, int initial_w, int initial_h);
+  bool Extract(const uint8_t* data, int w, int h, ExtractResult* result);
+  const StatusReport& LastStatus() const { return last_status_; }
+
+ private:
+  void ResetStatus(const std::string& stage);
+  void AddStatusMessage(StatusSeverity severity,
+                        const std::string& stage,
+                        const std::string& message,
+                        const std::string& detail = "");
+  bool Fail(const std::string& stage,
+            const std::string& message,
+            const std::string& detail = "");
+  id<MTLLibrary> LoadMetalLibrary(id<MTLDevice> device);
+  id<MTLComputePipelineState> MakePipeline(const char* name);
+  bool CommitAndWait(id<MTLCommandBuffer> commandBuffer,
+                     const std::string& stage);
+
+  void SetupOctaves(int w, int h);
+  void ResetSizeDependentResources();
+  void ConfigureForSize(int w, int h);
+  void SetupOctave(Octave& oct,
+                   int o,
+                   float delta,
+                   int w,
+                   int h,
+                   int num_scales,
+                   const std::vector<float>& sigmas);
+
+  void EncodeSeedTexture(id<MTLComputeCommandEncoder> enc,
+                         id<MTLTexture> outputTexture);
+  void EncodeOctave(id<MTLComputeCommandEncoder> enc,
+                    Octave& oct,
+                    id<MTLTexture> inputTexture);
+  void EncodeGaussianSeries(id<MTLComputeCommandEncoder> enc, Octave& oct);
+  void EncodeDifferences(id<MTLComputeCommandEncoder> enc, Octave& oct);
+  void EncodeExtrema(id<MTLComputeCommandEncoder> enc, Octave& oct);
+
+  int ReadExtremaCount(Octave& oct);
+  void EncodeInterpolateKeypoints(id<MTLComputeCommandEncoder> enc,
+                                  Octave& oct,
+                                  int extrema_count);
+  void ReadInterpolatedKeypoints(Octave& oct,
+                                 int extrema_count,
+                                 std::vector<DetectedKeypoint>* keypoints);
+  int PrepareOrientationInputs(Octave& oct,
+                               const std::vector<DetectedKeypoint>& keypoints);
+  void EncodeOrientations(id<MTLComputeCommandEncoder> enc,
+                          Octave& oct,
+                          int count);
+  void ReadOrientations(Octave& oct,
+                        int count,
+                        const std::vector<DetectedKeypoint>& keypoints,
+                        std::vector<std::pair<int, float>>* oriented);
+  int PrepareDescriptorInputs(
+      Octave& oct,
+      const std::vector<DetectedKeypoint>& keypoints,
+      const std::vector<std::pair<int, float>>& oriented);
+  void EncodeDescriptors(id<MTLComputeCommandEncoder> enc,
+                         Octave& oct,
+                         int count);
+  void ReadDescriptors(Octave& oct,
+                       int count,
+                       const std::vector<DetectedKeypoint>& keypoints,
+                       const std::vector<std::pair<int, float>>& oriented,
+                       ExtractResult* result);
+
+  // Metal objects
+  id<MTLDevice> device_ = nil;
+  id<MTLCommandQueue> commandQueue_ = nil;
+  id<MTLLibrary> library_ = nil;
+
+  // Compute pipelines
+  id<MTLComputePipelineState> bilinearUpScalePipeline_ = nil;
+  id<MTLComputePipelineState> nearestNeighborDownScalePipeline_ = nil;
+  id<MTLComputePipelineState> convolutionXPipeline_ = nil;
+  id<MTLComputePipelineState> convolutionYPipeline_ = nil;
+  id<MTLComputePipelineState> convolutionSeriesXPipeline_ = nil;
+  id<MTLComputePipelineState> convolutionSeriesYPipeline_ = nil;
+  id<MTLComputePipelineState> subtractPipeline_ = nil;
+  id<MTLComputePipelineState> siftExtremaListPipeline_ = nil;
+  id<MTLComputePipelineState> siftInterpolatePipeline_ = nil;
+  id<MTLComputePipelineState> siftOrientationPipeline_ = nil;
+  id<MTLComputePipelineState> siftDescriptorsPipeline_ = nil;
+
+  // Seed textures
+  id<MTLTexture> luminosityTexture_ = nil;    // R8Unorm, input size
+  id<MTLTexture> scaledTexture_ = nil;        // R32Float, seed size
+  id<MTLTexture> seedConvWorkTexture_ = nil;  // R32Float, seed size, private
+
+  // Seed-stage parameter buffers
+  id<MTLBuffer> seedConvWeightsBuffer_ = nil;
+  id<MTLBuffer> seedConvParamsBuffer_ = nil;
+  id<MTLBuffer> bilinearParamsBuffer_ = nil;
+  int seed_conv_weight_count_ = 0;
+
+  // Octaves
+  std::vector<Octave> octaves_;
+
+  // Options & dimensions
+  Options options_;
+  int extrema_capacity_ = kMinExtremaCapacity;
+  int keypoint_capacity_ = kMinKeypointCapacity;
+  int descriptor_capacity_ = kMinDescriptorCapacity;
+  float sigma_min_ = 0.8f;
+  float delta_min_ = 0.5f;
+  float sigma_input_ = 0.5f;
+  int input_w_ = 0, input_h_ = 0;
+  int seed_w_ = 0, seed_h_ = 0;
+  int alloc_w_ = 0, alloc_h_ = 0;
+  size_t num_active_octaves_ = 0;
+  std::string device_name_;
+  StatusReport last_status_;
+};
+
 void SiftMetalExtractorImpl::ResetStatus(const std::string& stage) {
-  last_status_ = StatusReport();
+  last_status_ = StatusReport{};
+  last_status_.ok = true;
   last_status_.stage = stage;
-  if (device_) {
-    last_status_.device_name = NSStringToString([device_ name]);
-  }
+  last_status_.device_name = device_name_;
+  last_status_.capacity.extrema_capacity = extrema_capacity_;
 }
 
 void SiftMetalExtractorImpl::AddStatusMessage(StatusSeverity severity,
                                               const std::string& stage,
                                               const std::string& message,
                                               const std::string& detail) {
-  StatusMessage status_message;
-  status_message.severity = severity;
-  status_message.stage = stage;
-  status_message.message = message;
-  status_message.detail = detail;
-  last_status_.messages.push_back(status_message);
-
+  last_status_.messages.push_back(StatusMessage{severity, stage, message, detail});
   if (severity == StatusSeverity::kError) {
     last_status_.ok = false;
     last_status_.stage = stage;
-    last_status_.message = message;
-  } else if (last_status_.message.empty() && severity == StatusSeverity::kWarning) {
-    last_status_.message = "Completed with warnings";
-  }
-
-  if (severity != StatusSeverity::kInfo) {
-    NSLog(@"SiftMetal [%s] %s: %s%s%s",
-          StatusSeverityName(severity),
-          stage.c_str(),
-          message.c_str(),
-          detail.empty() ? "" : " - ",
-          detail.c_str());
+    last_status_.message = detail.empty() ? message : (message + " (" + detail + ")");
   }
 }
 
-void SiftMetalExtractorImpl::RecordCapacityDrop(const std::string& stage,
-                                                const std::string& resource,
-                                                int64_t dropped,
-                                                int64_t capacity,
-                                                int64_t observed) {
-  if (dropped <= 0) return;
-
-  if (resource == "extrema") {
-    last_status_.capacity.dropped_extrema += dropped;
-  } else if (resource == "keypoints") {
-    last_status_.capacity.dropped_keypoints += dropped;
-  } else if (resource == "orientations") {
-    last_status_.capacity.dropped_orientations += dropped;
-  } else if (resource == "descriptors") {
-    last_status_.capacity.dropped_descriptors += dropped;
-  } else if (resource == "features") {
-    last_status_.capacity.dropped_features += dropped;
-  }
-
-  std::ostringstream detail;
-  detail << "observed=" << observed << ", capacity=" << capacity << ", dropped=" << dropped;
-  AddStatusMessage(StatusSeverity::kWarning,
-                   stage,
-                   "Dropped " + resource + " due to bounded capacity",
-                   detail.str());
-}
-
-bool SiftMetalExtractorImpl::WaitForCommandBuffer(id<MTLCommandBuffer> cb,
-                                                  const std::string& stage) {
-  if (!cb) {
-    AddStatusMessage(StatusSeverity::kError, stage, "Failed to create Metal command buffer");
-    return false;
-  }
-
-  [cb commit];
-  [cb waitUntilCompleted];
-
-  if (cb.status == MTLCommandBufferStatusCompleted) {
-    return true;
-  }
-
-  std::ostringstream detail;
-  detail << "status=" << CommandBufferStatusName(cb.status);
-  const std::string error = NSErrorToString(cb.error);
-  if (!error.empty()) {
-    detail << ", error=" << error;
-  }
-
-  AddStatusMessage(StatusSeverity::kError,
-                   stage,
-                   "Metal command buffer did not complete successfully",
-                   detail.str());
+bool SiftMetalExtractorImpl::Fail(const std::string& stage,
+                                  const std::string& message,
+                                  const std::string& detail) {
+  AddStatusMessage(StatusSeverity::kError, stage, message, detail);
   return false;
+}
+
+id<MTLLibrary> SiftMetalExtractorImpl::LoadMetalLibrary(id<MTLDevice> device) {
+  // Honor explicit environment overrides first for shader development.
+  const char* env_override = std::getenv("COLMAP_SIFT_METAL_METALLIB");
+  if (!env_override || env_override[0] == '\0') {
+    env_override = std::getenv("COLMAP_SIFT_METAL_METALLIB_PATH");
+  }
+  if (env_override && env_override[0] != '\0') {
+    std::string path_str(env_override);
+    MetallibPathAttempt attempt;
+    attempt.path = path_str;
+    NSString* ns_path = [NSString stringWithUTF8String:path_str.c_str()];
+    attempt.exists =
+        ns_path != nil &&
+        [[NSFileManager defaultManager] fileExistsAtPath:ns_path];
+    if (!attempt.exists) {
+      attempt.error = "file does not exist";
+      last_status_.metallib_path_attempts.push_back(attempt);
+      AddStatusMessage(StatusSeverity::kError,
+                       "init.metallib",
+                       "Configured SiftMetal metallib override not found",
+                       path_str);
+      return nil;
+    }
+    NSError* error = nil;
+    id<MTLLibrary> library =
+        [device newLibraryWithURL:[NSURL fileURLWithPath:ns_path] error:&error];
+    attempt.loaded = (library != nil);
+    if (!library) {
+      attempt.error = NSErrorToString(error);
+      last_status_.metallib_path_attempts.push_back(attempt);
+      AddStatusMessage(StatusSeverity::kError,
+                       "init.metallib",
+                       "Failed to load SiftMetal metallib override",
+                       attempt.error);
+      return nil;
+    }
+    last_status_.metallib_path_attempts.push_back(attempt);
+    return library;
+  }
+
+  // Default path: load offline-compiled embedded metallib bytes directly.
+  MetallibPathAttempt embedded_attempt;
+  embedded_attempt.path = "<embedded:sift.metallib>";
+  embedded_attempt.exists = (kSiftMetalLibraryDataSize > 0);
+  if (!embedded_attempt.exists) {
+    embedded_attempt.error = "embedded sift.metallib is empty";
+    last_status_.metallib_path_attempts.push_back(embedded_attempt);
+    AddStatusMessage(StatusSeverity::kError,
+                     "init.metallib",
+                     "Embedded SiftMetal metallib is empty");
+    return nil;
+  }
+
+  NSError* error = nil;
+  dispatch_data_t data = dispatch_data_create(kSiftMetalLibraryData,
+                                              kSiftMetalLibraryDataSize,
+                                              nullptr,
+                                              DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+  embedded_attempt.loaded = (library != nil);
+  if (!library) {
+    embedded_attempt.error = NSErrorToString(error);
+    last_status_.metallib_path_attempts.push_back(embedded_attempt);
+    AddStatusMessage(StatusSeverity::kError,
+                     "init.metallib",
+                     "Failed to load embedded SiftMetal metallib",
+                     embedded_attempt.error);
+    return nil;
+  }
+  last_status_.metallib_path_attempts.push_back(embedded_attempt);
+  return library;
+}
+
+id<MTLComputePipelineState> SiftMetalExtractorImpl::MakePipeline(
+    const char* name) {
+  NSString* nsName = [NSString stringWithUTF8String:name];
+  id<MTLFunction> func = [library_ newFunctionWithName:nsName];
+  if (!func) {
+    AddStatusMessage(StatusSeverity::kError,
+                     "init.pipeline",
+                     std::string("Failed to find Metal function '") + name + "'");
+    return nil;
+  }
+  NSError* error = nil;
+  id<MTLComputePipelineState> ps =
+      [device_ newComputePipelineStateWithFunction:func error:&error];
+  if (!ps || error) {
+    AddStatusMessage(StatusSeverity::kError,
+                     "init.pipeline",
+                     std::string("Failed to create pipeline for '") + name + "'",
+                     NSErrorToString(error));
+    return nil;
+  }
+  return ps;
+}
+
+bool SiftMetalExtractorImpl::CommitAndWait(id<MTLCommandBuffer> commandBuffer,
+                                           const std::string& stage) {
+  if (!commandBuffer) {
+    return Fail(stage, "Failed to create Metal command buffer");
+  }
+  [commandBuffer commit];
+  [commandBuffer waitUntilCompleted];
+  if (commandBuffer.error) {
+    return Fail(stage,
+                "Metal command buffer failed",
+                NSErrorToString(commandBuffer.error));
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
-bool SiftMetalExtractorImpl::Init(const Options& opts, int max_w, int max_h) {
-  options_ = opts;
-
-  device_ = nil;
-  commandQueue_ = nil;
-  library_ = nil;
-  bilinearUpScalePipeline_ = nil;
-  nearestNeighborDownScalePipeline_ = nil;
-  convolutionXPipeline_ = nil;
-  convolutionYPipeline_ = nil;
-  convolutionSeriesXPipeline_ = nil;
-  convolutionSeriesYPipeline_ = nil;
-  subtractPipeline_ = nil;
-  siftGradientPipeline_ = nil;
-  siftExtremaListPipeline_ = nil;
-  siftInterpolatePipeline_ = nil;
-  siftOrientationPipeline_ = nil;
-  siftDescriptorsPipeline_ = nil;
-  luminosityTexture_ = nil;
-  scaledTexture_ = nil;
-  seedTexture_ = nil;
-  seedConvWorkTexture_ = nil;
-  seedConvWeightsBuffer_ = nil;
-  seedConvParamsBuffer_ = nil;
-  uploadBuffer_ = nil;
-  octaves_.clear();
-  input_w_ = 0;
-  input_h_ = 0;
-  seed_w_ = 0;
-  seed_h_ = 0;
-
+bool SiftMetalExtractorImpl::Init(const Options& opts,
+                                  int initial_w,
+                                  int initial_h) {
   ResetStatus("init");
-  last_status_.requested_max_image_width = max_w;
-  last_status_.requested_max_image_height = max_h;
+  last_status_.requested_max_image_width = initial_w;
+  last_status_.requested_max_image_height = initial_h;
 
-  // Get the default Metal device.
+  if (initial_w <= 0 || initial_h <= 0 ||
+      (opts.first_octave != -1 && opts.first_octave != 0) ||
+      opts.scales_per_octave <= 0 || opts.max_num_features <= 0 ||
+      !std::isfinite(opts.peak_threshold) || opts.peak_threshold <= 0.0f ||
+      !std::isfinite(opts.edge_threshold) || opts.edge_threshold <= 0.0f ||
+      (!opts.upright && opts.max_num_orientations <= 0)) {
+    return Fail("init.options", "Invalid SiftMetal extractor options");
+  }
+
+  options_ = opts;
+  const int max_num_features = options_.max_num_features;
+  const int max_num_orientations =
+      options_.upright ? 1 : std::max(1, options_.max_num_orientations);
+  const int64_t requested_descriptors =
+      static_cast<int64_t>(max_num_features) * max_num_orientations;
+  if (requested_descriptors > std::numeric_limits<int>::max()) {
+    return Fail("init.options", "Requested descriptor capacity overflows int");
+  }
+
+  const int requested_descriptor_capacity =
+      static_cast<int>(requested_descriptors);
+  extrema_capacity_ = static_cast<int>(std::min<int64_t>(
+      std::max<int64_t>(kMinExtremaCapacity,
+                        static_cast<int64_t>(max_num_features) * 8LL),
+      std::numeric_limits<int>::max() /
+          static_cast<int64_t>(sizeof(SIFTInterpolateOutputKeypoint))));
+  keypoint_capacity_ = std::max(kMinKeypointCapacity, max_num_features);
+  descriptor_capacity_ =
+      std::max(kMinDescriptorCapacity, requested_descriptor_capacity);
+  last_status_.capacity.extrema_capacity = extrema_capacity_;
+
   device_ = MTLCreateSystemDefaultDevice();
   if (!device_) {
-    AddStatusMessage(StatusSeverity::kError, "init.device", "Metal default device is unavailable");
-    return false;
+    return Fail("init.device", "No default Metal device is available");
   }
-  last_status_.device_name = NSStringToString([device_ name]);
+  device_name_ = device_.name ? std::string(device_.name.UTF8String) : "";
+  last_status_.device_name = device_name_;
 
   commandQueue_ = [device_ newCommandQueue];
   if (!commandQueue_) {
-    AddStatusMessage(StatusSeverity::kError,
-                     "init.command_queue",
-                     "Failed to create Metal command queue",
-                     "device=" + last_status_.device_name);
-    return false;
+    return Fail("init.queue", "Failed to create Metal command queue");
   }
 
-  // Load the pre-compiled metal library.
-  std::vector<std::string> candidate_paths = MetallibCandidatePaths();
-  for (const std::string& path : candidate_paths) {
-    MetallibPathAttempt attempt;
-    attempt.path = path;
-    attempt.exists = FileExists(path);
-    if (!attempt.exists) {
-      last_status_.metallib_path_attempts.push_back(std::move(attempt));
-      continue;
-    }
-
-    NSError* error = nil;
-    NSURL* libURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-    library_ = [device_ newLibraryWithURL:libURL error:&error];
-    attempt.loaded = library_ != nil;
-    attempt.error = NSErrorToString(error);
-    last_status_.metallib_path_attempts.push_back(std::move(attempt));
-    if (library_) {
-      break;
-    }
-  }
+  library_ = LoadMetalLibrary(device_);
   if (!library_) {
-    // Fallback: try default library.
-    library_ = [device_ newDefaultLibrary];
-    AddStatusMessage(
-        library_ ? StatusSeverity::kInfo : StatusSeverity::kWarning,
-        "init.library.default",
-        library_ ? "Loaded default Metal library" : "Default Metal library was unavailable");
-  }
-  if (!library_) {
-    std::ostringstream detail;
-    detail << "device=" << last_status_.device_name
-           << ", path_attempts=" << last_status_.metallib_path_attempts.size();
-    for (const MetallibPathAttempt& attempt : last_status_.metallib_path_attempts) {
-      detail << " [" << attempt.path << " exists=" << (attempt.exists ? "true" : "false");
-      if (!attempt.error.empty()) {
-        detail << " error=" << attempt.error;
-      }
-      detail << "]";
-    }
-    AddStatusMessage(
-        StatusSeverity::kError, "init.library", "Failed to load Metal library", detail.str());
     return false;
   }
 
-  // Create all compute pipelines.
-  bool pipeline_ok = true;
-  const auto make_pipeline = [&](const char* name) -> id<MTLComputePipelineState> {
-    std::string error_detail;
-    id<MTLComputePipelineState> pipeline = MakePipeline(device_, library_, name, &error_detail);
-    if (pipeline == nil) {
-      pipeline_ok = false;
-      AddStatusMessage(StatusSeverity::kError,
-                       std::string("init.pipeline.") + name,
-                       "Failed to create Metal compute pipeline",
-                       error_detail);
-    }
-    return pipeline;
-  };
-  bilinearUpScalePipeline_ = make_pipeline("bilinearUpScale");
-  nearestNeighborDownScalePipeline_ = make_pipeline("nearestNeighborDownScale");
-  convolutionXPipeline_ = make_pipeline("convolutionX");
-  convolutionYPipeline_ = make_pipeline("convolutionY");
-  convolutionSeriesXPipeline_ = make_pipeline("convolutionSeriesX");
-  convolutionSeriesYPipeline_ = make_pipeline("convolutionSeriesY");
-  subtractPipeline_ = make_pipeline("subtract");
-  siftGradientPipeline_ = make_pipeline("siftGradient");
-  siftExtremaListPipeline_ = make_pipeline("siftExtremaList");
-  siftInterpolatePipeline_ = make_pipeline("siftInterpolate");
-  siftOrientationPipeline_ = make_pipeline("siftOrientation");
-  siftDescriptorsPipeline_ = make_pipeline("siftDescriptors");
+  bilinearUpScalePipeline_ = MakePipeline("bilinearUpScale");
+  nearestNeighborDownScalePipeline_ = MakePipeline("nearestNeighborDownScale");
+  convolutionXPipeline_ = MakePipeline("convolutionX");
+  convolutionYPipeline_ = MakePipeline("convolutionY");
+  convolutionSeriesXPipeline_ = MakePipeline("convolutionSeriesX");
+  convolutionSeriesYPipeline_ = MakePipeline("convolutionSeriesY");
+  subtractPipeline_ = MakePipeline("subtract");
+  siftExtremaListPipeline_ = MakePipeline("siftExtremaList");
+  siftInterpolatePipeline_ = MakePipeline("siftInterpolate");
+  siftOrientationPipeline_ = MakePipeline("siftOrientation");
+  siftDescriptorsPipeline_ = MakePipeline("siftDescriptors");
 
-  if (!pipeline_ok) {
+  if (!bilinearUpScalePipeline_ || !nearestNeighborDownScalePipeline_ ||
+      !convolutionXPipeline_ || !convolutionYPipeline_ ||
+      !convolutionSeriesXPipeline_ || !convolutionSeriesYPipeline_ ||
+      !subtractPipeline_ || !siftExtremaListPipeline_ ||
+      !siftInterpolatePipeline_ || !siftOrientationPipeline_ ||
+      !siftDescriptorsPipeline_) {
     return false;
   }
 
-  // Determine seed size based on first_octave.
-  if (opts.first_octave == -1) {
-    delta_min_ = 0.5f;
-  } else {
-    delta_min_ = 1.0f;
-  }
+  delta_min_ = (opts.first_octave == -1) ? 0.5f : 1.0f;
+  // VLFeat and the descriptor shader use a base sigma of 1.6 octave texels.
+  // Store sigma in input-image coordinates, including without 2x upscaling.
+  sigma_min_ = 1.6f * delta_min_;
 
-  // Compute seed Gaussian blur kernel.
-  float sigma_seed = std::sqrt(sigma_min_ * sigma_min_ - sigma_input_ * sigma_input_) / delta_min_;
+  input_w_ = initial_w;
+  input_h_ = initial_h;
+  alloc_w_ = initial_w;
+  alloc_h_ = initial_h;
+  seed_w_ = static_cast<int>(float(initial_w) / delta_min_);
+  seed_h_ = static_cast<int>(float(initial_h) / delta_min_);
+
+  luminosityTexture_ = MakeTexture2D(
+      device_, initial_w, initial_h, MTLPixelFormatR8Unorm, MTLStorageModeShared);
+  scaledTexture_ = MakeTexture2D(
+      device_, seed_w_, seed_h_, MTLPixelFormatR32Float, MTLStorageModePrivate);
+  seedConvWorkTexture_ = MakeTexture2D(
+      device_, seed_w_, seed_h_, MTLPixelFormatR32Float, MTLStorageModePrivate);
+
+  float sigma_seed =
+      std::sqrt(sigma_min_ * sigma_min_ - sigma_input_ * sigma_input_) /
+      delta_min_;
   auto seedWeights = GaussianWeights(sigma_seed);
-  seedConvWeightsBuffer_ = [device_ newBufferWithBytes:seedWeights.data()
-                                                length:seedWeights.size() * sizeof(float)
-                                               options:MTLResourceStorageModeShared];
-  uint32_t seedWeightCount = static_cast<uint32_t>(seedWeights.size());
-  seedConvParamsBuffer_ = [device_ newBufferWithBytes:&seedWeightCount
-                                               length:sizeof(uint32_t)
-                                              options:MTLResourceStorageModeShared];
-  if (!seedConvWeightsBuffer_ || !seedConvParamsBuffer_) {
-    AddStatusMessage(
-        StatusSeverity::kError, "init.resources", "Failed to allocate seed convolution buffers");
-    return false;
+  seedConvWeightsBuffer_ =
+      [device_ newBufferWithBytes:seedWeights.data()
+                           length:seedWeights.size() * sizeof(float)
+                          options:MTLResourceStorageModeShared];
+  seed_conv_weight_count_ = static_cast<int>(seedWeights.size());
+  seedConvParamsBuffer_ =
+      [device_ newBufferWithLength:sizeof(SeedConvolutionParameters)
+                           options:MTLResourceStorageModeShared];
+  bilinearParamsBuffer_ =
+      [device_ newBufferWithLength:sizeof(BilinearUpScaleParameters)
+                           options:MTLResourceStorageModeShared];
+
+  if (!luminosityTexture_ || !scaledTexture_ || !seedConvWorkTexture_ ||
+      !seedConvWeightsBuffer_ || !seedConvParamsBuffer_ ||
+      !bilinearParamsBuffer_) {
+    return Fail("init.resources", "Failed to allocate SiftMetal seed resources");
   }
 
-  last_status_.message = "Initialized Metal SIFT runtime";
+  SetupOctaves(initial_w, initial_h);
+  if (!OctavesResourcesReady(octaves_)) {
+    return Fail("init.octaves", "Failed to allocate SiftMetal octave resources");
+  }
+  ConfigureForSize(initial_w, initial_h);
+
+  last_status_.image_width = input_w_;
+  last_status_.image_height = input_h_;
+  last_status_.seed_width = seed_w_;
+  last_status_.seed_height = seed_h_;
   return true;
 }
 
 // ---------------------------------------------------------------------------
 // SetupOctaves
 // ---------------------------------------------------------------------------
-bool SiftMetalExtractorImpl::SetupOctaves(int w, int h) {
+void SiftMetalExtractorImpl::SetupOctaves(int w, int h) {
   int num_octaves = options_.num_octaves;
+  const int seed_w = static_cast<int>(float(w) / delta_min_);
+  const int seed_h = static_cast<int>(float(h) / delta_min_);
+  int max_usable_octaves = 0;
+  for (int ow = seed_w, oh = seed_h; ow >= 8 && oh >= 8; ow /= 2, oh /= 2) {
+    ++max_usable_octaves;
+  }
+
   if (num_octaves <= 0) {
-    // Match SiftGPU's octave count: floor(log2(min(w,h))) - 3
-    // But applied to the seed image dimensions (after upscaling).
-    int seed_min =
-        std::min(static_cast<int>(float(w) / delta_min_), static_cast<int>(float(h) / delta_min_));
-    num_octaves = static_cast<int>(std::floor(std::log2(float(seed_min)))) - 3;
+    int seed_min = std::min(seed_w, seed_h);
+    num_octaves =
+        static_cast<int>(std::floor(std::log2(float(seed_min)))) - 3;
     num_octaves = std::max(1, num_octaves);
+  } else {
+    num_octaves = std::min(num_octaves, max_usable_octaves);
   }
 
   octaves_.clear();
@@ -721,17 +609,26 @@ bool SiftMetalExtractorImpl::SetupOctaves(int w, int h) {
       sigmas.push_back(ratio * sigma_min_ * scale);
     }
 
-    Octave oct;
-    if (!SetupOctave(oct, o, delta, ow, oh, ns, sigmas)) {
-      octaves_.clear();
-      return false;
-    }
-    octaves_.push_back(std::move(oct));
+    octaves_.emplace_back();
+    SetupOctave(octaves_.back(), o, delta, ow, oh, ns, sigmas);
   }
-  return true;
 }
 
-bool SiftMetalExtractorImpl::SetupOctave(Octave& oct,
+void SiftMetalExtractorImpl::ResetSizeDependentResources() {
+  luminosityTexture_ = nil;
+  scaledTexture_ = nil;
+  seedConvWorkTexture_ = nil;
+  octaves_.clear();
+  input_w_ = 0;
+  input_h_ = 0;
+  seed_w_ = 0;
+  seed_h_ = 0;
+  alloc_w_ = 0;
+  alloc_h_ = 0;
+  num_active_octaves_ = 0;
+}
+
+void SiftMetalExtractorImpl::SetupOctave(Octave& oct,
                                          int o,
                                          float delta,
                                          int w,
@@ -748,720 +645,656 @@ bool SiftMetalExtractorImpl::SetupOctave(Octave& oct,
   int numGaussians = num_scales + 3;
   int numDifferences = num_scales + 2;
 
-  oct.gaussianTextures =
-      MakeTexture2DArray(device_, w, h, numGaussians, MTLPixelFormatR32Float, MTLStorageModeShared);
+  oct.gaussianTextures = MakeTexture2DArray(
+      device_, w, h, numGaussians, MTLPixelFormatR32Float, MTLStorageModePrivate);
   oct.differenceTextures = MakeTexture2DArray(
-      device_, w, h, numDifferences, MTLPixelFormatR32Float, MTLStorageModeShared);
-  oct.gradientTextures = MakeTexture2DArray(
-      device_, w, h, numGaussians, MTLPixelFormatRG32Float, MTLStorageModeShared);
+      device_, w, h, numDifferences, MTLPixelFormatR32Float, MTLStorageModePrivate);
+  NearestNeighborScaleParameters downscale_params = {};
+  downscale_params.inputSlice = static_cast<int32_t>(num_scales);
+  downscale_params.outputSlice = 0;
+  downscale_params.inputWidth = static_cast<int32_t>(w * 2);
+  downscale_params.inputHeight = static_cast<int32_t>(h * 2);
+  downscale_params.outputWidth = static_cast<int32_t>(w);
+  downscale_params.outputHeight = static_cast<int32_t>(h);
+  oct.downscaleParamsBuffer =
+      [device_ newBufferWithBytes:&downscale_params
+                           length:sizeof(NearestNeighborScaleParameters)
+                          options:MTLResourceStorageModeShared];
 
-  // Convolution work texture (single-slice private).
-  oct.convWorkTexture =
-      MakeTexture2DArray(device_, w, h, 1, MTLPixelFormatR32Float, MTLStorageModePrivate);
-  if (!oct.gaussianTextures || !oct.differenceTextures || !oct.gradientTextures ||
-      !oct.convWorkTexture) {
-    AddStatusMessage(StatusSeverity::kError,
-                     "layout.octave",
-                     "Failed to allocate octave textures",
-                     "octave=" + std::to_string(o));
-    return false;
-  }
+  oct.convWorkTexture = MakeTexture2DArray(
+      device_, w, h, 1, MTLPixelFormatR32Float, MTLStorageModePrivate);
 
-  // Build convolution parameter buffers for Gaussian series.
   oct.convPairs.resize(numGaussians - 1);
   for (int s = 1; s < numGaussians; ++s) {
     float sa = sigmas[s - 1];
     float sb = sigmas[s];
     float rho = std::sqrt(sb * sb - sa * sa) / delta;
     auto weights = GaussianWeights(rho);
+    constexpr size_t kMaxOddWeights =
+        CONVOLUTION_WEIGHTS_LENGTH -
+        ((CONVOLUTION_WEIGHTS_LENGTH % 2 == 0) ? 1 : 0);
+    size_t weight_offset = 0;
+    size_t weight_count = weights.size();
+    if (weight_count > kMaxOddWeights) {
+      weight_offset = (weight_count - kMaxOddWeights) / 2;
+      weight_count = kMaxOddWeights;
+      float weight_sum = 0.0f;
+      for (size_t k = 0; k < weight_count; ++k) {
+        weight_sum += weights[weight_offset + k];
+      }
+      if (weight_sum > 0.0f) {
+        for (size_t k = 0; k < weight_count; ++k) {
+          weights[weight_offset + k] /= weight_sum;
+        }
+      }
+    }
 
-    // X pass: read from slice [s-1], write to work slice [0]
     ConvolutionParameters paramsX = {};
     paramsX.inputDepth = static_cast<int32_t>(s - 1);
     paramsX.outputDepth = 0;
-    paramsX.count = static_cast<int32_t>(weights.size());
+    paramsX.count = static_cast<int32_t>(weight_count);
+    paramsX.width = static_cast<int32_t>(w);
+    paramsX.height = static_cast<int32_t>(h);
     std::memcpy(paramsX.weights,
-                weights.data(),
-                std::min(weights.size(), (size_t)CONVOLUTION_WEIGHTS_LENGTH) * sizeof(float));
-    oct.convPairs[s - 1].paramsX = [device_ newBufferWithBytes:&paramsX
-                                                        length:sizeof(ConvolutionParameters)
-                                                       options:MTLResourceStorageModeShared];
+                weights.data() + weight_offset,
+                weight_count * sizeof(float));
+    oct.convPairs[s - 1].paramsX =
+        [device_ newBufferWithBytes:&paramsX
+                             length:sizeof(ConvolutionParameters)
+                            options:MTLResourceStorageModeShared];
 
-    // Y pass: read from work slice [0], write to slice [s]
     ConvolutionParameters paramsY = {};
     paramsY.inputDepth = 0;
     paramsY.outputDepth = static_cast<int32_t>(s);
-    paramsY.count = static_cast<int32_t>(weights.size());
+    paramsY.count = static_cast<int32_t>(weight_count);
+    paramsY.width = static_cast<int32_t>(w);
+    paramsY.height = static_cast<int32_t>(h);
     std::memcpy(paramsY.weights,
-                weights.data(),
-                std::min(weights.size(), (size_t)CONVOLUTION_WEIGHTS_LENGTH) * sizeof(float));
-    oct.convPairs[s - 1].paramsY = [device_ newBufferWithBytes:&paramsY
-                                                        length:sizeof(ConvolutionParameters)
-                                                       options:MTLResourceStorageModeShared];
-    if (!oct.convPairs[s - 1].paramsX || !oct.convPairs[s - 1].paramsY) {
-      AddStatusMessage(StatusSeverity::kError,
-                       "layout.octave.convolution",
-                       "Failed to allocate octave convolution buffers",
-                       "octave=" + std::to_string(o) + ", scale=" + std::to_string(s));
-      return false;
-    }
+                weights.data() + weight_offset,
+                weight_count * sizeof(float));
+    oct.convPairs[s - 1].paramsY =
+        [device_ newBufferWithBytes:&paramsY
+                             length:sizeof(ConvolutionParameters)
+                            options:MTLResourceStorageModeShared];
   }
 
-  const int64_t extrema_search_space = ExtremaSearchSpaceSize(w, h, num_scales);
-  if (extrema_search_space > std::numeric_limits<uint32_t>::max()) {
-    std::ostringstream detail;
-    detail << "octave=" << o << ", search_space=" << extrema_search_space;
-    AddStatusMessage(StatusSeverity::kError,
-                     "layout.octave.extrema",
-                     "Octave extrema search space exceeds Metal SIFT indexing capacity",
-                     detail.str());
-    return false;
-  }
-  oct.extrema_linear_count = static_cast<uint32_t>(extrema_search_space);
-  oct.extrema_capacity = ComputeExtremaCapacity(options_, extrema_search_space);
-  oct.keypoint_capacity = ComputeKeypointCapacity(oct.extrema_capacity);
-  oct.descriptor_capacity = ComputeDescriptorCapacity(options_, oct.keypoint_capacity);
-
-  // Extrema buffers
   oct.extremaOutputBuffer =
-      [device_ newBufferWithLength:static_cast<NSUInteger>(oct.extrema_capacity) *
-                                   sizeof(SIFTExtremaResult)
+      [device_ newBufferWithLength:extrema_capacity_ * sizeof(SIFTExtremaResult)
                            options:MTLResourceStorageModeShared];
-  oct.extremaIndexBuffer = [device_ newBufferWithLength:sizeof(uint32_t)
-                                                options:MTLResourceStorageModeShared];
-  oct.extremaParamsBuffer = [device_ newBufferWithLength:sizeof(SIFTExtremaParameters)
-                                                 options:MTLResourceStorageModeShared];
-  if (!oct.extremaOutputBuffer || !oct.extremaIndexBuffer || !oct.extremaParamsBuffer) {
-    AddStatusMessage(StatusSeverity::kError,
-                     "layout.octave.extrema",
-                     "Failed to allocate extrema buffers",
-                     "octave=" + std::to_string(o));
-    return false;
-  }
-  auto* extremaParams = static_cast<SIFTExtremaParameters*>(oct.extremaParamsBuffer.contents);
-  extremaParams->outputCapacity = oct.extrema_capacity;
-  extremaParams->gridWidth = static_cast<uint32_t>(w - 2);
-  extremaParams->gridHeight = static_cast<uint32_t>(h - 2);
-  extremaParams->linearStart = 0;
-  extremaParams->linearEnd = oct.extrema_linear_count;
+  oct.extremaIndexBuffer =
+      [device_ newBufferWithLength:sizeof(uint32_t)
+                           options:MTLResourceStorageModeShared];
+  SIFTExtremaParameters extrema_params = {};
+  extrema_params.capacity = static_cast<uint32_t>(extrema_capacity_);
+  extrema_params.peakThreshold = options_.peak_threshold;
+  oct.extremaParamsBuffer =
+      [device_ newBufferWithBytes:&extrema_params
+                           length:sizeof(SIFTExtremaParameters)
+                          options:MTLResourceStorageModeShared];
 
-  // Interpolation buffers
-  oct.interpolateInputBuffer =
-      [device_ newBufferWithLength:static_cast<NSUInteger>(oct.keypoint_capacity) *
-                                   sizeof(SIFTInterpolateInputKeypoint)
-                           options:MTLResourceStorageModeShared];
   oct.interpolateOutputBuffer =
-      [device_ newBufferWithLength:static_cast<NSUInteger>(oct.keypoint_capacity) *
+      [device_ newBufferWithLength:extrema_capacity_ *
                                    sizeof(SIFTInterpolateOutputKeypoint)
                            options:MTLResourceStorageModeShared];
-  oct.interpolateParamsBuffer = [device_ newBufferWithLength:sizeof(SIFTInterpolateParameters)
-                                                     options:MTLResourceStorageModeShared];
-  if (!oct.interpolateInputBuffer || !oct.interpolateOutputBuffer || !oct.interpolateParamsBuffer) {
-    AddStatusMessage(StatusSeverity::kError,
-                     "layout.octave.interpolate",
-                     "Failed to allocate interpolation buffers",
-                     "octave=" + std::to_string(o));
-    return false;
-  }
+  oct.interpolateParamsBuffer =
+      [device_ newBufferWithLength:sizeof(SIFTInterpolateParameters)
+                           options:MTLResourceStorageModeShared];
 
-  // Orientation buffers
   oct.orientationInputBuffer =
-      [device_ newBufferWithLength:static_cast<NSUInteger>(oct.keypoint_capacity) *
+      [device_ newBufferWithLength:keypoint_capacity_ *
                                    sizeof(SIFTOrientationKeypoint)
                            options:MTLResourceStorageModeShared];
   oct.orientationOutputBuffer =
-      [device_ newBufferWithLength:static_cast<NSUInteger>(oct.keypoint_capacity) *
+      [device_ newBufferWithLength:keypoint_capacity_ *
                                    sizeof(SIFTOrientationResult)
                            options:MTLResourceStorageModeShared];
-  oct.orientationParamsBuffer = [device_ newBufferWithLength:sizeof(SIFTOrientationParameters)
-                                                     options:MTLResourceStorageModeShared];
-  if (!oct.orientationInputBuffer || !oct.orientationOutputBuffer || !oct.orientationParamsBuffer) {
-    AddStatusMessage(StatusSeverity::kError,
-                     "layout.octave.orientation",
-                     "Failed to allocate orientation buffers",
-                     "octave=" + std::to_string(o));
-    return false;
-  }
+  oct.orientationParamsBuffer =
+      [device_ newBufferWithLength:sizeof(SIFTOrientationParameters)
+                           options:MTLResourceStorageModeShared];
 
-  // Descriptor buffers
   oct.descriptorInputBuffer =
-      [device_ newBufferWithLength:static_cast<NSUInteger>(oct.descriptor_capacity) *
+      [device_ newBufferWithLength:descriptor_capacity_ *
                                    sizeof(SIFTDescriptorInput)
                            options:MTLResourceStorageModeShared];
   oct.descriptorOutputBuffer =
-      [device_ newBufferWithLength:static_cast<NSUInteger>(oct.descriptor_capacity) *
+      [device_ newBufferWithLength:descriptor_capacity_ *
                                    sizeof(SIFTDescriptorResult)
                            options:MTLResourceStorageModeShared];
-  oct.descriptorParamsBuffer = [device_ newBufferWithLength:sizeof(SIFTDescriptorParameters)
-                                                    options:MTLResourceStorageModeShared];
-  if (!oct.descriptorInputBuffer || !oct.descriptorOutputBuffer || !oct.descriptorParamsBuffer) {
-    AddStatusMessage(StatusSeverity::kError,
-                     "layout.octave.descriptor",
-                     "Failed to allocate descriptor buffers",
-                     "octave=" + std::to_string(o));
-    return false;
-  }
-  return true;
+  oct.descriptorParamsBuffer =
+      [device_ newBufferWithLength:sizeof(SIFTDescriptorParameters)
+                           options:MTLResourceStorageModeShared];
 }
 
-bool SiftMetalExtractorImpl::EnsureImageLayout(int w, int h) {
-  const int seed_w = static_cast<int>(float(w) / delta_min_);
-  const int seed_h = static_cast<int>(float(h) / delta_min_);
-  last_status_.image_width = w;
-  last_status_.image_height = h;
-  last_status_.seed_width = seed_w;
-  last_status_.seed_height = seed_h;
-
-  if (w == input_w_ && h == input_h_ && luminosityTexture_ && scaledTexture_ && seedTexture_ &&
-      seedConvWorkTexture_ && uploadBuffer_) {
-    return true;
-  }
-
+void SiftMetalExtractorImpl::ConfigureForSize(int w, int h) {
   input_w_ = w;
   input_h_ = h;
-  seed_w_ = seed_w;
-  seed_h_ = seed_h;
+  seed_w_ = static_cast<int>(float(w) / delta_min_);
+  seed_h_ = static_cast<int>(float(h) / delta_min_);
 
-  luminosityTexture_ = MakeTexture2D(device_, w, h, MTLPixelFormatR32Float, MTLStorageModeShared);
-  scaledTexture_ =
-      MakeTexture2D(device_, seed_w_, seed_h_, MTLPixelFormatR32Float, MTLStorageModeShared);
-  seedTexture_ =
-      MakeTexture2D(device_, seed_w_, seed_h_, MTLPixelFormatR32Float, MTLStorageModeShared);
-  seedConvWorkTexture_ =
-      MakeTexture2D(device_, seed_w_, seed_h_, MTLPixelFormatR32Float, MTLStorageModePrivate);
+  auto* bilinear =
+      static_cast<BilinearUpScaleParameters*>(bilinearParamsBuffer_.contents);
+  bilinear->inputWidth = static_cast<int32_t>(w);
+  bilinear->inputHeight = static_cast<int32_t>(h);
+  bilinear->outputWidth = static_cast<int32_t>(seed_w_);
+  bilinear->outputHeight = static_cast<int32_t>(seed_h_);
 
-  uploadBuffer_ = [device_ newBufferWithLength:static_cast<size_t>(w) * h * sizeof(float)
-                                       options:MTLResourceStorageModeShared];
+  auto* seedConv =
+      static_cast<SeedConvolutionParameters*>(seedConvParamsBuffer_.contents);
+  seedConv->count = static_cast<int32_t>(seed_conv_weight_count_);
+  seedConv->width = static_cast<int32_t>(seed_w_);
+  seedConv->height = static_cast<int32_t>(seed_h_);
 
-  if (!luminosityTexture_ || !scaledTexture_ || !seedTexture_ || !seedConvWorkTexture_ ||
-      !uploadBuffer_) {
-    std::ostringstream detail;
-    detail << "image=" << w << "x" << h << ", seed=" << seed_w_ << "x" << seed_h_;
-    AddStatusMessage(StatusSeverity::kError,
-                     "layout.seed",
-                     "Failed to allocate image layout resources",
-                     detail.str());
-    return false;
+  int num_octaves = options_.num_octaves;
+  if (num_octaves <= 0) {
+    const int seed_min = std::min(seed_w_, seed_h_);
+    num_octaves =
+        static_cast<int>(std::floor(std::log2(float(seed_min)))) - 3;
+    num_octaves = std::max(1, num_octaves);
+  } else {
+    int max_usable_octaves = 0;
+    for (int ow = seed_w_, oh = seed_h_; ow >= 8 && oh >= 8;
+         ow /= 2, oh /= 2) {
+      ++max_usable_octaves;
+    }
+    num_octaves = std::min(num_octaves, max_usable_octaves);
   }
+  num_octaves = std::min<int>(num_octaves, static_cast<int>(octaves_.size()));
 
-  return SetupOctaves(w, h);
+  num_active_octaves_ = 0;
+  int prev_w = seed_w_;
+  int prev_h = seed_h_;
+  for (int o = 0; o < num_octaves; ++o) {
+    const float delta = delta_min_ * std::pow(2.0f, float(o));
+    const int ow = static_cast<int>(float(w) / delta);
+    const int oh = static_cast<int>(float(h) / delta);
+    if (ow < 8 || oh < 8) {
+      break;
+    }
+
+    Octave& oct = octaves_[o];
+    oct.width = ow;
+    oct.height = oh;
+    for (auto& pair : oct.convPairs) {
+      auto* px = static_cast<ConvolutionParameters*>(pair.paramsX.contents);
+      px->width = static_cast<int32_t>(ow);
+      px->height = static_cast<int32_t>(oh);
+      auto* py = static_cast<ConvolutionParameters*>(pair.paramsY.contents);
+      py->width = static_cast<int32_t>(ow);
+      py->height = static_cast<int32_t>(oh);
+    }
+    auto* downscale = static_cast<NearestNeighborScaleParameters*>(
+        oct.downscaleParamsBuffer.contents);
+    downscale->inputWidth = static_cast<int32_t>(prev_w);
+    downscale->inputHeight = static_cast<int32_t>(prev_h);
+    downscale->outputWidth = static_cast<int32_t>(ow);
+    downscale->outputHeight = static_cast<int32_t>(oh);
+
+    prev_w = ow;
+    prev_h = oh;
+    ++num_active_octaves_;
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Extract
 // ---------------------------------------------------------------------------
-bool SiftMetalExtractorImpl::Extract(const uint8_t* data, int w, int h, ExtractResult* result) {
+bool SiftMetalExtractorImpl::Extract(const uint8_t* data,
+                                     int w,
+                                     int h,
+                                     ExtractResult* result) {
   ResetStatus("extract");
   last_status_.image_width = w;
   last_status_.image_height = h;
 
-  if (data == nullptr || result == nullptr || w <= 0 || h <= 0) {
-    AddStatusMessage(StatusSeverity::kError,
-                     "extract.input",
-                     "Invalid image input",
-                     "data=" + std::string(data == nullptr ? "null" : "set") +
-                         ", result=" + std::string(result == nullptr ? "null" : "set") +
-                         ", width=" + std::to_string(w) + ", height=" + std::to_string(h));
-    if (result != nullptr) {
-      result->status = last_status_;
-    }
-    return false;
+  if (!result) {
+    return Fail("extract.args", "Null ExtractResult pointer");
   }
-
   result->keypoints.clear();
   result->descriptors.clear();
-  result->status = StatusReport();
 
-  if (!device_ || !commandQueue_ || !library_) {
-    AddStatusMessage(
-        StatusSeverity::kError, "extract.runtime", "Metal SIFT runtime is not initialized");
+  if (!data || w <= 0 || h <= 0) {
+    Fail("extract.args", "Invalid image buffer or dimensions");
     result->status = last_status_;
     return false;
   }
 
-  if (!EnsureImageLayout(w, h)) {
-    result->status = last_status_;
-    return false;
-  }
+  // Reuse a fitting pyramid unless its retained pixel area exceeds 2x the
+  // input area. When growing, allocate the exact new shape so a landscape to
+  // portrait switch never retains an oversized square pyramid.
+  if (w != input_w_ || h != input_h_) {
+    const int64_t input_area = static_cast<int64_t>(w) * h;
+    const int64_t allocated_area = static_cast<int64_t>(alloc_w_) * alloc_h_;
+    if (w > alloc_w_ || h > alloc_h_ || allocated_area > 2 * input_area) {
+      ResetSizeDependentResources();
+      alloc_w_ = w;
+      alloc_h_ = h;
+      const int seed_alloc_w = static_cast<int>(float(alloc_w_) / delta_min_);
+      const int seed_alloc_h = static_cast<int>(float(alloc_h_) / delta_min_);
 
-  if (octaves_.empty()) {
-    last_status_.message = "Extraction completed without octaves";
-    result->status = last_status_;
-    return true;
-  }
+      luminosityTexture_ = MakeTexture2D(
+          device_, alloc_w_, alloc_h_, MTLPixelFormatR8Unorm, MTLStorageModeShared);
+      scaledTexture_ = MakeTexture2D(device_,
+                                     seed_alloc_w,
+                                     seed_alloc_h,
+                                     MTLPixelFormatR32Float,
+                                     MTLStorageModePrivate);
+      seedConvWorkTexture_ = MakeTexture2D(device_,
+                                           seed_alloc_w,
+                                           seed_alloc_h,
+                                           MTLPixelFormatR32Float,
+                                           MTLStorageModePrivate);
+      if (!luminosityTexture_ || !scaledTexture_ || !seedConvWorkTexture_) {
+        ResetSizeDependentResources();
+        Fail("extract.resize", "Failed to allocate resized SiftMetal textures");
+        result->status = last_status_;
+        return false;
+      }
 
-  // Convert uint8 grayscale to float and upload to luminosity texture.
-  float* uploadPtr = static_cast<float*>(uploadBuffer_.contents);
-  size_t npixels = (size_t)w * h;
-  for (size_t i = 0; i < npixels; ++i) {
-    uploadPtr[i] = static_cast<float>(data[i]) / 255.0f;
-  }
-  MTLRegion region = MTLRegionMake2D(0, 0, w, h);
-  [luminosityTexture_ replaceRegion:region
-                        mipmapLevel:0
-                          withBytes:uploadPtr
-                        bytesPerRow:w * sizeof(float)];
-
-  // Phase 1: Build scale-space pyramid (DoG + gradients + extrema).
-  {
-    id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
-    EncodeSeedTexture(cb);
-
-    // First octave reads from seed texture (2D).
-    if (!EncodeOctave(cb, octaves_[0], seedTexture_, true)) {
-      result->status = last_status_;
-      return false;
-    }
-
-    // Subsequent octaves read from previous octave's Gaussian textures.
-    for (size_t i = 1; i < octaves_.size(); ++i) {
-      if (!EncodeOctave(cb, octaves_[i], octaves_[i - 1].gaussianTextures, false)) {
+      SetupOctaves(alloc_w_, alloc_h_);
+      if (!OctavesResourcesReady(octaves_)) {
+        ResetSizeDependentResources();
+        Fail("extract.resize", "Failed to allocate resized SiftMetal octaves");
         result->status = last_status_;
         return false;
       }
     }
 
-    if (!WaitForCommandBuffer(cb, "extract.scale_space")) {
+    ConfigureForSize(w, h);
+  }
+
+  last_status_.seed_width = seed_w_;
+  last_status_.seed_height = seed_h_;
+
+  if (num_active_octaves_ == 0) {
+    result->status = last_status_;
+    return true;
+  }
+
+  MTLRegion region = MTLRegionMake2D(0, 0, w, h);
+  [luminosityTexture_ replaceRegion:region
+                        mipmapLevel:0
+                          withBytes:data
+                        bytesPerRow:w];
+
+  // Phase 1: Scale-space pyramid + DoG + extrema in one compute encoder.
+  {
+    if (seed_w_ != octaves_[0].width || seed_h_ != octaves_[0].height) {
+      Fail("extract.pyramid", "Seed dimensions do not match octave 0");
+      result->status = last_status_;
+      return false;
+    }
+
+    id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
+    if (!cb) {
+      Fail("extract.pyramid", "Failed to create scale-space command buffer");
+      result->status = last_status_;
+      return false;
+    }
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) {
+      Fail("extract.pyramid", "Failed to create scale-space compute encoder");
+      result->status = last_status_;
+      return false;
+    }
+    EncodeSeedTexture(enc, octaves_[0].gaussianTextures);
+    EncodeOctave(enc, octaves_[0], nil);
+    for (size_t i = 1; i < num_active_octaves_; ++i) {
+      EncodeOctave(enc, octaves_[i], octaves_[i - 1].gaussianTextures);
+    }
+    [enc endEncoding];
+
+    if (!CommitAndWait(cb, "extract.pyramid")) {
       result->status = last_status_;
       return false;
     }
   }
 
-  // Phase 2: For each octave, read extrema, interpolate, orientate, describe.
-  for (auto& oct : octaves_) {
-    int extremaCount = ReadExtremaCount(oct);
-    if (extremaCount < 0) {
+  // Phase 2: Cross-octave batched interpolation, orientation, and descriptors.
+  const size_t num_octaves = num_active_octaves_;
+  std::vector<int> extrema_counts(num_octaves, 0);
+  std::vector<int> orientation_counts(num_octaves, 0);
+  std::vector<int> descriptor_counts(num_octaves, 0);
+  std::vector<std::vector<DetectedKeypoint>> oct_keypoints(num_octaves);
+  std::vector<std::vector<std::pair<int, float>>> oct_oriented(num_octaves);
+
+  // Stage 1: interpolate extrema across all octaves in one command buffer.
+  {
+    id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
+    if (!cb) {
+      Fail("extract.interpolate", "Failed to create interpolation command buffer");
       result->status = last_status_;
       return false;
     }
-    if (extremaCount <= 0) continue;
-
-    int interpolatedCount = InterpolateKeypoints(oct, extremaCount);
-    if (interpolatedCount < 0) {
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) {
+      Fail("extract.interpolate", "Failed to create interpolation encoder");
       result->status = last_status_;
       return false;
     }
-
-    // Read interpolated keypoints.
-    auto* interpOut =
-        static_cast<SIFTInterpolateOutputKeypoint*>(oct.interpolateOutputBuffer.contents);
-    float sigmaRatio = oct.sigmas[1] / oct.sigmas[0];
-
-    std::vector<Keypoint> octKeypoints;
-    for (int k = 0; k < interpolatedCount; ++k) {
-      auto& p = interpOut[k];
-      if (!p.converged) continue;
-
-      Keypoint kp;
-      kp.x = p.absoluteX;
-      kp.y = p.absoluteY;
-      kp.sigma = oct.sigmas[p.scale] * std::pow(sigmaRatio, p.subScale);
-      kp.orientation = 0;  // Will be set during orientation pass.
-      octKeypoints.push_back(kp);
+    bool encoded = false;
+    for (size_t i = 0; i < num_octaves; ++i) {
+      const int extremaCount = ReadExtremaCount(octaves_[i]);
+      extrema_counts[i] = extremaCount;
+      if (extremaCount <= 0) {
+        continue;
+      }
+      EncodeInterpolateKeypoints(enc, octaves_[i], extremaCount);
+      encoded = true;
     }
-
-    if (octKeypoints.empty()) continue;
-
-    // Compute orientations.
-    std::vector<std::pair<int, float>> oriented;  // (keypoint_index, theta)
-    if (!ComputeOrientations(oct, octKeypoints, oriented)) {
-      result->status = last_status_;
-      return false;
-    }
-
-    if (oriented.empty()) continue;
-
-    // Compute descriptors.
-    if (!ComputeDescriptors(oct, octKeypoints, oriented, result)) {
+    [enc endEncoding];
+    if (encoded && !CommitAndWait(cb, "extract.interpolate")) {
       result->status = last_status_;
       return false;
     }
   }
 
-  // Sort by scale (descending) and truncate to max_num_features.
-  if (options_.max_num_features > 0 && (int)result->keypoints.size() > options_.max_num_features) {
-    const int64_t dropped_features =
-        static_cast<int64_t>(result->keypoints.size()) - options_.max_num_features;
-    last_status_.capacity.dropped_features += dropped_features;
-    std::ostringstream detail;
-    detail << "observed=" << result->keypoints.size()
-           << ", max_num_features=" << options_.max_num_features
-           << ", dropped=" << dropped_features;
-    AddStatusMessage(StatusSeverity::kWarning,
-                     "extract.feature_limit",
-                     "Dropped features due to max_num_features limit",
-                     detail.str());
-    // Create index array, sort by sigma descending with deterministic tie
-    // breaks, then restore the original extraction order among retained rows.
-    std::vector<int> indices(result->keypoints.size());
-    std::iota(indices.begin(), indices.end(), 0);
-    std::sort(indices.begin(), indices.end(), [&](int a, int b) {
-      const Keypoint& lhs = result->keypoints[a];
-      const Keypoint& rhs = result->keypoints[b];
-      if (lhs.sigma != rhs.sigma) return lhs.sigma > rhs.sigma;
-      if (lhs.y != rhs.y) return lhs.y < rhs.y;
-      if (lhs.x != rhs.x) return lhs.x < rhs.x;
-      if (lhs.orientation != rhs.orientation) return lhs.orientation < rhs.orientation;
-      return a < b;
-    });
-    indices.resize(options_.max_num_features);
-    std::sort(indices.begin(), indices.end());  // Restore order.
-
-    std::vector<Keypoint> newKp;
-    std::vector<float> newDesc;
-    newKp.reserve(options_.max_num_features);
-    newDesc.reserve(options_.max_num_features * 128);
-    for (int idx : indices) {
-      newKp.push_back(result->keypoints[idx]);
-      newDesc.insert(newDesc.end(),
-                     result->descriptors.begin() + idx * 128,
-                     result->descriptors.begin() + (idx + 1) * 128);
+  // Read converged keypoints and keep at most max_num_features unique
+  // keypoints (largest scale first) before orientation/descriptor stages.
+  size_t total_keypoints = 0;
+  for (size_t i = 0; i < num_octaves; ++i) {
+    if (extrema_counts[i] <= 0) {
+      continue;
     }
-    result->keypoints = std::move(newKp);
-    result->descriptors = std::move(newDesc);
+    ReadInterpolatedKeypoints(
+        octaves_[i], extrema_counts[i], &oct_keypoints[i]);
+    total_keypoints += oct_keypoints[i].size();
+  }
+  if (options_.max_num_features > 0 &&
+      total_keypoints > static_cast<size_t>(options_.max_num_features)) {
+    struct Candidate {
+      float sigma;
+      size_t oct_idx;
+      size_t kp_idx;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(total_keypoints);
+    for (size_t i = 0; i < num_octaves; ++i) {
+      for (size_t j = 0; j < oct_keypoints[i].size(); ++j) {
+        candidates.push_back({oct_keypoints[i][j].keypoint.sigma, i, j});
+      }
+    }
+    const size_t limit = static_cast<size_t>(options_.max_num_features);
+    last_status_.capacity.dropped_features +=
+        static_cast<int64_t>(total_keypoints - limit);
+    std::nth_element(candidates.begin(),
+                     candidates.begin() + limit,
+                     candidates.end(),
+                     [](const Candidate& a, const Candidate& b) {
+                       return a.sigma > b.sigma;
+                     });
+    std::vector<std::vector<size_t>> keep_indices(num_octaves);
+    for (size_t k = 0; k < limit; ++k) {
+      keep_indices[candidates[k].oct_idx].push_back(candidates[k].kp_idx);
+    }
+    for (size_t i = 0; i < num_octaves; ++i) {
+      std::sort(keep_indices[i].begin(), keep_indices[i].end());
+      std::vector<DetectedKeypoint> kept;
+      kept.reserve(keep_indices[i].size());
+      for (const size_t idx : keep_indices[i]) {
+        kept.push_back(oct_keypoints[i][idx]);
+      }
+      oct_keypoints[i] = std::move(kept);
+    }
   }
 
-  if (last_status_.message.empty()) {
-    last_status_.message = "Extraction completed";
+  // Stage 2: compute orientations across all octaves in one command buffer.
+  if (options_.upright) {
+    for (size_t i = 0; i < num_octaves; ++i) {
+      oct_oriented[i].reserve(oct_keypoints[i].size());
+      for (int k = 0; k < static_cast<int>(oct_keypoints[i].size()); ++k) {
+        oct_oriented[i].emplace_back(k, 0.0f);
+      }
+    }
+  } else {
+    {
+      id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
+      if (!cb) {
+        Fail("extract.orientation", "Failed to create orientation command buffer");
+        result->status = last_status_;
+        return false;
+      }
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      if (!enc) {
+        Fail("extract.orientation", "Failed to create orientation encoder");
+        result->status = last_status_;
+        return false;
+      }
+      bool encoded = false;
+      for (size_t i = 0; i < num_octaves; ++i) {
+        if (oct_keypoints[i].empty()) {
+          continue;
+        }
+        const int count =
+            PrepareOrientationInputs(octaves_[i], oct_keypoints[i]);
+        orientation_counts[i] = count;
+        if (count <= 0) {
+          continue;
+        }
+        EncodeOrientations(enc, octaves_[i], count);
+        encoded = true;
+      }
+      [enc endEncoding];
+      if (encoded && !CommitAndWait(cb, "extract.orientation")) {
+        result->status = last_status_;
+        return false;
+      }
+    }
+    for (size_t i = 0; i < num_octaves; ++i) {
+      if (orientation_counts[i] <= 0) {
+        continue;
+      }
+      ReadOrientations(octaves_[i],
+                       orientation_counts[i],
+                       oct_keypoints[i],
+                       &oct_oriented[i]);
+    }
   }
+
+  // Stage 3: compute descriptors across all octaves in one command buffer.
+  {
+    id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
+    if (!cb) {
+      Fail("extract.descriptor", "Failed to create descriptor command buffer");
+      result->status = last_status_;
+      return false;
+    }
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) {
+      Fail("extract.descriptor", "Failed to create descriptor encoder");
+      result->status = last_status_;
+      return false;
+    }
+    bool encoded = false;
+    for (size_t i = 0; i < num_octaves; ++i) {
+      if (oct_oriented[i].empty()) {
+        continue;
+      }
+      const int count = PrepareDescriptorInputs(
+          octaves_[i], oct_keypoints[i], oct_oriented[i]);
+      descriptor_counts[i] = count;
+      if (count <= 0) {
+        continue;
+      }
+      EncodeDescriptors(enc, octaves_[i], count);
+      encoded = true;
+    }
+    [enc endEncoding];
+    if (encoded && !CommitAndWait(cb, "extract.descriptor")) {
+      result->status = last_status_;
+      return false;
+    }
+  }
+
+  // Stage 4: read back descriptors.
+  size_t total_descriptors = 0;
+  for (size_t i = 0; i < num_octaves; ++i) {
+    total_descriptors += static_cast<size_t>(std::max(0, descriptor_counts[i]));
+  }
+  result->keypoints.reserve(total_descriptors);
+  result->descriptors.reserve(total_descriptors * 128);
+  for (size_t i = 0; i < num_octaves; ++i) {
+    if (descriptor_counts[i] <= 0) {
+      continue;
+    }
+    ReadDescriptors(octaves_[i],
+                    descriptor_counts[i],
+                    oct_keypoints[i],
+                    oct_oriented[i],
+                    result);
+  }
+
   result->status = last_status_;
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// EncodeSeedTexture: upscale grayscale input + Gaussian blur.
-// ---------------------------------------------------------------------------
-void SiftMetalExtractorImpl::EncodeSeedTexture(id<MTLCommandBuffer> cb) {
-  // Bilinear upscale luminosity → scaled.
-  if (seed_w_ != input_w_ || seed_h_ != input_h_) {
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:bilinearUpScalePipeline_];
-    [enc setTexture:scaledTexture_ atIndex:0];
-    [enc setTexture:luminosityTexture_ atIndex:1];
-    MTLSize tg = {16, 16, 1};
-    MTLSize grid = {(NSUInteger)(seed_w_ + 15) / 16, (NSUInteger)(seed_h_ + 15) / 16, 1};
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
-  } else {
-    // Same size: just copy.
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromTexture:luminosityTexture_ toTexture:scaledTexture_];
-    [blit endEncoding];
-  }
+void SiftMetalExtractorImpl::EncodeSeedTexture(
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLTexture> outputTexture) {
+  MTLSize tg = {16, 16, 1};
+  MTLSize grid = {
+      (NSUInteger)(seed_w_ + 15) / 16, (NSUInteger)(seed_h_ + 15) / 16, 1};
 
-  // Gaussian blur scaled → seed (separable 1D convolution).
-  {
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:convolutionXPipeline_];
-    [enc setTexture:seedConvWorkTexture_ atIndex:0];
-    [enc setTexture:scaledTexture_ atIndex:1];
-    [enc setBuffer:seedConvWeightsBuffer_ offset:0 atIndex:0];
-    [enc setBuffer:seedConvParamsBuffer_ offset:0 atIndex:1];
-    MTLSize tg = {16, 16, 1};
-    MTLSize grid = {(NSUInteger)(seed_w_ + 15) / 16, (NSUInteger)(seed_h_ + 15) / 16, 1};
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
-  }
-  {
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:convolutionYPipeline_];
-    [enc setTexture:seedTexture_ atIndex:0];
-    [enc setTexture:seedConvWorkTexture_ atIndex:1];
-    [enc setBuffer:seedConvWeightsBuffer_ offset:0 atIndex:0];
-    [enc setBuffer:seedConvParamsBuffer_ offset:0 atIndex:1];
-    MTLSize tg = {16, 16, 1};
-    MTLSize grid = {(NSUInteger)(seed_w_ + 15) / 16, (NSUInteger)(seed_h_ + 15) / 16, 1};
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
-  }
+  [enc setComputePipelineState:bilinearUpScalePipeline_];
+  [enc setTexture:scaledTexture_ atIndex:0];
+  [enc setTexture:luminosityTexture_ atIndex:1];
+  [enc setBuffer:bilinearParamsBuffer_ offset:0 atIndex:0];
+  [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+  [enc setComputePipelineState:convolutionXPipeline_];
+  [enc setTexture:seedConvWorkTexture_ atIndex:0];
+  [enc setTexture:scaledTexture_ atIndex:1];
+  [enc setBuffer:seedConvWeightsBuffer_ offset:0 atIndex:0];
+  [enc setBuffer:seedConvParamsBuffer_ offset:0 atIndex:1];
+  [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+  [enc setComputePipelineState:convolutionYPipeline_];
+  [enc setTexture:outputTexture atIndex:0];
+  [enc setTexture:seedConvWorkTexture_ atIndex:1];
+  [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
-// ---------------------------------------------------------------------------
-// EncodeOctave
-// ---------------------------------------------------------------------------
-bool SiftMetalExtractorImpl::EncodeOctave(id<MTLCommandBuffer> cb,
+void SiftMetalExtractorImpl::EncodeOctave(id<MTLComputeCommandEncoder> enc,
                                           Octave& oct,
-                                          id<MTLTexture> inputTexture,
-                                          bool inputIs2D) {
+                                          id<MTLTexture> inputTexture) {
   int w = oct.width;
   int h = oct.height;
 
-  // Copy/scale input into gaussian slice 0.
-  if (inputIs2D) {
-    // 2D texture → first slice of 2DArray.
-    if ((int)inputTexture.width == w && (int)inputTexture.height == h) {
-      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-      [blit copyFromTexture:inputTexture
-                sourceSlice:0
-                sourceLevel:0
-               sourceOrigin:MTLOriginMake(0, 0, 0)
-                 sourceSize:MTLSizeMake(w, h, 1)
-                  toTexture:oct.gaussianTextures
-           destinationSlice:0
-           destinationLevel:0
-          destinationOrigin:MTLOriginMake(0, 0, 0)];
-      [blit endEncoding];
-    } else {
-      std::ostringstream detail;
-      detail << "input=" << (inputTexture ? inputTexture.width : 0) << "x"
-             << (inputTexture ? inputTexture.height : 0) << ", octave=" << w << "x" << h;
-      AddStatusMessage(StatusSeverity::kError,
-                       "extract.scale_space.octave_" + std::to_string(oct.o),
-                       "Octave seed texture dimensions do not match",
-                       detail.str());
-      return false;
-    }
-  } else {
-    // Nearest-neighbor downscale from previous octave's gaussian[num_scales].
-    id<MTLBuffer> paramsBuf = [device_ newBufferWithLength:sizeof(NearestNeighborScaleParameters)
-                                                   options:MTLResourceStorageModeShared];
-    if (!paramsBuf) {
-      AddStatusMessage(StatusSeverity::kError,
-                       "extract.scale_space.octave_" + std::to_string(oct.o),
-                       "Failed to allocate octave downscale parameters");
-      return false;
-    }
-    auto* p = static_cast<NearestNeighborScaleParameters*>(paramsBuf.contents);
-    p->inputSlice = oct.num_scales;
-    p->outputSlice = 0;
-
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  if (inputTexture) {
     [enc setComputePipelineState:nearestNeighborDownScalePipeline_];
     [enc setTexture:oct.gaussianTextures atIndex:0];
     [enc setTexture:inputTexture atIndex:1];
-    [enc setBuffer:paramsBuf offset:0 atIndex:0];
+    [enc setBuffer:oct.downscaleParamsBuffer offset:0 atIndex:0];
     MTLSize tg = {16, 16, 1};
     MTLSize grid = {(NSUInteger)(w + 15) / 16, (NSUInteger)(h + 15) / 16, 1};
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
   }
 
-  // Gaussian series blur.
-  EncodeGaussianSeries(cb, oct);
-  // Differences.
-  EncodeDifferences(cb, oct);
-  // Gradients.
-  EncodeGradients(cb, oct);
-  // Extrema detection.
-  EncodeExtrema(cb, oct, oct.extrema_capacity, 0, oct.extrema_linear_count);
-  return true;
+  EncodeGaussianSeries(enc, oct);
+  EncodeDifferences(enc, oct);
+  EncodeExtrema(enc, oct);
 }
 
-void SiftMetalExtractorImpl::EncodeGaussianSeries(id<MTLCommandBuffer> cb, Octave& oct) {
+void SiftMetalExtractorImpl::EncodeGaussianSeries(
+    id<MTLComputeCommandEncoder> enc,
+    Octave& oct) {
   int w = oct.width;
   int h = oct.height;
   MTLSize tg = {16, 16, 1};
-  MTLSize grid = {(NSUInteger)(w + 15) / 16, (NSUInteger)(h + 15) / 16, 1};
+  constexpr NSUInteger kBlock = 16 * CONVOLUTION_OUTPUTS_PER_THREAD;
+  MTLSize gridX = {
+      ((NSUInteger)w + kBlock - 1) / kBlock, (NSUInteger)(h + 15) / 16, 1};
+  MTLSize gridY = {
+      (NSUInteger)(w + 15) / 16, ((NSUInteger)h + kBlock - 1) / kBlock, 1};
 
   for (auto& pair : oct.convPairs) {
-    // X pass: gaussian → work
-    {
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      [enc setComputePipelineState:convolutionSeriesXPipeline_];
-      [enc setTexture:oct.convWorkTexture atIndex:0];
-      [enc setTexture:oct.gaussianTextures atIndex:1];
-      [enc setBuffer:pair.paramsX offset:0 atIndex:0];
-      [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-      [enc endEncoding];
-    }
-    // Y pass: work → gaussian
-    {
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      [enc setComputePipelineState:convolutionSeriesYPipeline_];
-      [enc setTexture:oct.gaussianTextures atIndex:0];
-      [enc setTexture:oct.convWorkTexture atIndex:1];
-      [enc setBuffer:pair.paramsY offset:0 atIndex:0];
-      [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-      [enc endEncoding];
-    }
+    [enc setComputePipelineState:convolutionSeriesXPipeline_];
+    [enc setTexture:oct.convWorkTexture atIndex:0];
+    [enc setTexture:oct.gaussianTextures atIndex:1];
+    [enc setBuffer:pair.paramsX offset:0 atIndex:0];
+    [enc dispatchThreadgroups:gridX threadsPerThreadgroup:tg];
+
+    [enc setComputePipelineState:convolutionSeriesYPipeline_];
+    [enc setTexture:oct.gaussianTextures atIndex:0];
+    [enc setTexture:oct.convWorkTexture atIndex:1];
+    [enc setBuffer:pair.paramsY offset:0 atIndex:0];
+    [enc dispatchThreadgroups:gridY threadsPerThreadgroup:tg];
   }
 }
 
-void SiftMetalExtractorImpl::EncodeDifferences(id<MTLCommandBuffer> cb, Octave& oct) {
+void SiftMetalExtractorImpl::EncodeDifferences(id<MTLComputeCommandEncoder> enc,
+                                               Octave& oct) {
   int w = oct.width;
   int h = oct.height;
   int numDiff = oct.num_scales + 2;
 
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
   [enc setComputePipelineState:subtractPipeline_];
   [enc setTexture:oct.differenceTextures atIndex:0];
   [enc setTexture:oct.gaussianTextures atIndex:1];
-  MTLSize tg = {8, 8, 8};
-  MTLSize grid = {(NSUInteger)(w + 7) / 8, (NSUInteger)(h + 7) / 8, (NSUInteger)(numDiff + 7) / 8};
+  MTLSize tg = {16, 16, 1};
+  MTLSize grid = {(NSUInteger)(w + 15) / 16,
+                  (NSUInteger)(h + 15) / 16,
+                  (NSUInteger)numDiff};
   [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-  [enc endEncoding];
 }
 
-void SiftMetalExtractorImpl::EncodeGradients(id<MTLCommandBuffer> cb, Octave& oct) {
-  int w = oct.width;
-  int h = oct.height;
-  int arrayLen = oct.num_scales + 3;
-
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-  [enc setComputePipelineState:siftGradientPipeline_];
-  [enc setTexture:oct.gradientTextures atIndex:0];
-  [enc setTexture:oct.gaussianTextures atIndex:1];
-  MTLSize tg = {8, 8, 8};
-  MTLSize grid = {(NSUInteger)(w + 7) / 8, (NSUInteger)(h + 7) / 8, (NSUInteger)(arrayLen + 7) / 8};
-  [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-  [enc endEncoding];
-}
-
-void SiftMetalExtractorImpl::EncodeExtrema(id<MTLCommandBuffer> cb,
-                                           Octave& oct,
-                                           uint32_t output_capacity,
-                                           uint32_t linear_start,
-                                           uint32_t linear_end) {
+void SiftMetalExtractorImpl::EncodeExtrema(id<MTLComputeCommandEncoder> enc,
+                                           Octave& oct) {
   int w = oct.width;
   int h = oct.height;
   int numDiff = oct.num_scales + 2;
 
-  auto* params = static_cast<SIFTExtremaParameters*>(oct.extremaParamsBuffer.contents);
-  params->outputCapacity = output_capacity;
-  params->gridWidth = static_cast<uint32_t>(w - 2);
-  params->gridHeight = static_cast<uint32_t>(h - 2);
-  params->linearStart = linear_start;
-  params->linearEnd = linear_end;
-
-  // Reset index counter.
   auto* idx = static_cast<uint32_t*>(oct.extremaIndexBuffer.contents);
   *idx = 0;
 
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
   [enc setComputePipelineState:siftExtremaListPipeline_];
   [enc setBuffer:oct.extremaOutputBuffer offset:0 atIndex:0];
   [enc setBuffer:oct.extremaIndexBuffer offset:0 atIndex:1];
   [enc setBuffer:oct.extremaParamsBuffer offset:0 atIndex:2];
   [enc setTexture:oct.differenceTextures atIndex:0];
 
-  NSUInteger maxThreads =
-      std::min<NSUInteger>(siftExtremaListPipeline_.maxTotalThreadsPerThreadgroup,
-                           kMaxExtremaThreadgroupSize);
-  NSUInteger dim = (NSUInteger)std::cbrt((double)maxThreads);
-  MTLSize tg = {dim, dim, dim};
-  MTLSize gridSize = {(NSUInteger)(w - 2), (NSUInteger)(h - 2), (NSUInteger)(numDiff - 2)};
+  const NSUInteger maxThreads =
+      siftExtremaListPipeline_.maxTotalThreadsPerThreadgroup;
+  const NSUInteger tgWidth = std::min<NSUInteger>(
+      siftExtremaListPipeline_.threadExecutionWidth, maxThreads);
+  const NSUInteger tgHeight =
+      std::max<NSUInteger>(std::min<NSUInteger>(8, maxThreads / tgWidth), 1);
+  MTLSize tg = {tgWidth, tgHeight, 1};
+  MTLSize gridSize = {(NSUInteger)(w - 2),
+                      (NSUInteger)(h - 2),
+                      (NSUInteger)(numDiff - 2)};
   [enc dispatchThreads:gridSize threadsPerThreadgroup:tg];
-  [enc endEncoding];
 }
 
-// ---------------------------------------------------------------------------
-// ReadExtremaCount
-// ---------------------------------------------------------------------------
 int SiftMetalExtractorImpl::ReadExtremaCount(Octave& oct) {
   auto* idx = static_cast<uint32_t*>(oct.extremaIndexBuffer.contents);
-  const uint32_t observed = *idx;
-  last_status_.capacity.detected_extrema += observed;
-  last_status_.capacity.extrema_capacity += oct.extrema_capacity;
-  if (observed > oct.extrema_capacity) {
-    RecordCapacityDrop("extract.extrema.octave_" + std::to_string(oct.o),
-                       "extrema",
-                       observed - oct.extrema_capacity,
-                       oct.extrema_capacity,
-                       observed);
-    const int compacted_count = CompactExtremaDeterministically(oct, oct.extrema_capacity);
-    if (compacted_count < 0) return -1;
-    SortExtrema(oct, compacted_count);
-    *idx = 0;
-    return compacted_count;
-  }
-
-  int count = static_cast<int>(std::min(observed, oct.extrema_capacity));
-  SortExtrema(oct, count);
+  const uint32_t count = *idx;
   *idx = 0;
-  return count;
+  last_status_.capacity.detected_extrema += static_cast<int64_t>(count);
+  const uint32_t cap = static_cast<uint32_t>(extrema_capacity_);
+  if (count > cap) {
+    last_status_.capacity.dropped_extrema += static_cast<int64_t>(count - cap);
+  }
+  return static_cast<int>(std::min<uint32_t>(count, cap));
 }
 
-bool SiftMetalExtractorImpl::CountExtremaInRange(Octave& oct,
-                                                 uint32_t linear_end,
-                                                 uint32_t* count) {
-  if (count != nullptr) *count = 0;
+void SiftMetalExtractorImpl::EncodeInterpolateKeypoints(
+    id<MTLComputeCommandEncoder> enc,
+    Octave& oct,
+    int extremaCount) {
+  static_assert(sizeof(SIFTExtremaResult) ==
+                    sizeof(SIFTInterpolateInputKeypoint),
+                "Extrema/interpolate keypoint ABI mismatch");
+  static_assert(offsetof(SIFTExtremaResult, x) ==
+                        offsetof(SIFTInterpolateInputKeypoint, x) &&
+                    offsetof(SIFTExtremaResult, y) ==
+                        offsetof(SIFTInterpolateInputKeypoint, y) &&
+                    offsetof(SIFTExtremaResult, scale) ==
+                        offsetof(SIFTInterpolateInputKeypoint, scale),
+                "Extrema/interpolate keypoint field offset mismatch");
 
-  id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
-  EncodeExtrema(cb, oct, 0, 0, linear_end);
-  if (!WaitForCommandBuffer(cb, "extract.extrema.compact_count.octave_" +
-                                    std::to_string(oct.o))) {
-    return false;
-  }
-
-  auto* idx = static_cast<uint32_t*>(oct.extremaIndexBuffer.contents);
-  if (count != nullptr) *count = *idx;
-  return true;
-}
-
-int SiftMetalExtractorImpl::CompactExtremaDeterministically(Octave& oct,
-                                                            uint32_t target_count) {
-  if (target_count == 0) return 0;
-
-  uint32_t low = 0;
-  uint32_t high = oct.extrema_linear_count;
-  while (low < high) {
-    const uint32_t mid = low + (high - low) / 2;
-    uint32_t count = 0;
-    if (!CountExtremaInRange(oct, mid, &count)) {
-      return -1;
-    }
-    if (count >= target_count) {
-      high = mid;
-    } else {
-      low = mid + 1;
-    }
-  }
-
-  id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
-  EncodeExtrema(cb, oct, target_count, 0, low);
-  if (!WaitForCommandBuffer(cb, "extract.extrema.compact_write.octave_" +
-                                    std::to_string(oct.o))) {
-    return -1;
-  }
-
-  auto* idx = static_cast<uint32_t*>(oct.extremaIndexBuffer.contents);
-  const uint32_t compacted_count = std::min(*idx, target_count);
-  if (compacted_count != target_count) {
-    std::ostringstream detail;
-    detail << "requested=" << target_count << ", compacted=" << compacted_count
-           << ", cutoff=" << low;
-    AddStatusMessage(StatusSeverity::kWarning,
-                     "extract.extrema.compact.octave_" + std::to_string(oct.o),
-                     "Deterministic extrema compaction produced fewer candidates than expected",
-                     detail.str());
-  }
-  return static_cast<int>(compacted_count);
-}
-
-void SiftMetalExtractorImpl::SortExtrema(Octave& oct, int count) {
-  if (count <= 1) return;
-  auto* extrema = static_cast<SIFTExtremaResult*>(oct.extremaOutputBuffer.contents);
-  std::sort(extrema, extrema + count, [](const SIFTExtremaResult& lhs,
-                                         const SIFTExtremaResult& rhs) {
-    return lhs.linearIndex < rhs.linearIndex;
-  });
-}
-
-// ---------------------------------------------------------------------------
-// InterpolateKeypoints
-// ---------------------------------------------------------------------------
-int SiftMetalExtractorImpl::InterpolateKeypoints(Octave& oct, int extremaCount) {
-  const int capacity = static_cast<int>(oct.keypoint_capacity);
-  int count = std::min(extremaCount, capacity);
-  if (extremaCount > capacity) {
-    RecordCapacityDrop("extract.interpolate.octave_" + std::to_string(oct.o),
-                       "keypoints",
-                       extremaCount - capacity,
-                       capacity,
-                       extremaCount);
-  }
-
-  // Copy extrema to interpolation input buffer.
-  auto* extrema = static_cast<SIFTExtremaResult*>(oct.extremaOutputBuffer.contents);
-  auto* interpIn = static_cast<SIFTInterpolateInputKeypoint*>(oct.interpolateInputBuffer.contents);
-  for (int i = 0; i < count; ++i) {
-    interpIn[i].x = extrema[i].x;
-    interpIn[i].y = extrema[i].y;
-    interpIn[i].scale = extrema[i].scale;
-  }
-
-  // Set interpolation parameters.
-  auto* params = static_cast<SIFTInterpolateParameters*>(oct.interpolateParamsBuffer.contents);
+  auto* params = static_cast<SIFTInterpolateParameters*>(
+      oct.interpolateParamsBuffer.contents);
   params->dogThreshold = options_.peak_threshold;
   params->maxIterations = 5;
   params->maxOffset = 0.6f;
@@ -1471,257 +1304,268 @@ int SiftMetalExtractorImpl::InterpolateKeypoints(Octave& oct, int extremaCount) 
   params->edgeThreshold = options_.edge_threshold;
   params->numberOfScales = static_cast<int32_t>(oct.num_scales);
 
-  id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
   [enc setComputePipelineState:siftInterpolatePipeline_];
   [enc setBuffer:oct.interpolateOutputBuffer offset:0 atIndex:0];
-  [enc setBuffer:oct.interpolateInputBuffer offset:0 atIndex:1];
+  [enc setBuffer:oct.extremaOutputBuffer offset:0 atIndex:1];
   [enc setBuffer:oct.interpolateParamsBuffer offset:0 atIndex:2];
   [enc setTexture:oct.differenceTextures atIndex:0];
 
-  NSUInteger maxThreads = siftInterpolatePipeline_.maxTotalThreadsPerThreadgroup;
+  NSUInteger maxThreads =
+      siftInterpolatePipeline_.maxTotalThreadsPerThreadgroup;
   MTLSize tg = {maxThreads, 1, 1};
-  MTLSize gridSize = {(NSUInteger)count, 1, 1};
+  MTLSize gridSize = {(NSUInteger)extremaCount, 1, 1};
   [enc dispatchThreads:gridSize threadsPerThreadgroup:tg];
-  [enc endEncoding];
-
-  if (!WaitForCommandBuffer(cb, "extract.interpolate.octave_" + std::to_string(oct.o))) {
-    return -1;
-  }
-  return count;
 }
 
-// ---------------------------------------------------------------------------
-// ComputeOrientations
-// ---------------------------------------------------------------------------
-bool SiftMetalExtractorImpl::ComputeOrientations(Octave& oct,
-                                                 const std::vector<Keypoint>& keypoints,
-                                                 std::vector<std::pair<int, float>>& oriented) {
-  oriented.clear();
+void SiftMetalExtractorImpl::ReadInterpolatedKeypoints(
+    Octave& oct,
+    int extremaCount,
+    std::vector<DetectedKeypoint>* keypoints) {
+  keypoints->clear();
+  auto* interpOut = static_cast<SIFTInterpolateOutputKeypoint*>(
+      oct.interpolateOutputBuffer.contents);
+  const float sigmaRatio = oct.sigmas[1] / oct.sigmas[0];
 
+  for (int k = 0; k < extremaCount; ++k) {
+    auto& p = interpOut[k];
+    if (!p.converged) {
+      continue;
+    }
+    if (p.scale < 0 || p.scale >= static_cast<int32_t>(oct.sigmas.size()) ||
+        !std::isfinite(p.absoluteX) || !std::isfinite(p.absoluteY) ||
+        !std::isfinite(p.subScale)) {
+      continue;
+    }
+
+    DetectedKeypoint detected;
+    detected.keypoint.x = p.absoluteX;
+    detected.keypoint.y = p.absoluteY;
+    detected.keypoint.sigma =
+        oct.sigmas[p.scale] * std::pow(sigmaRatio, p.subScale);
+    if (!std::isfinite(detected.keypoint.sigma) ||
+        detected.keypoint.sigma <= 0.0f) {
+      continue;
+    }
+    detected.keypoint.orientation = 0;
+    detected.scale = p.scale;
+    detected.sub_scale = p.subScale;
+    keypoints->push_back(detected);
+  }
+}
+
+int SiftMetalExtractorImpl::PrepareOrientationInputs(
+    Octave& oct,
+    const std::vector<DetectedKeypoint>& keypoints) {
   float delta = oct.delta;
   float lambda = 1.5f;
   float orientThreshold = 0.8f;
-  float minX = 1.0f, minY = 1.0f;
-  float maxX = float(oct.width - 2);
-  float maxY = float(oct.height - 2);
 
-  auto* params = static_cast<SIFTOrientationParameters*>(oct.orientationParamsBuffer.contents);
+  auto* params = static_cast<SIFTOrientationParameters*>(
+      oct.orientationParamsBuffer.contents);
   params->delta = delta;
   params->lambda = lambda;
   params->orientationThreshold = orientThreshold;
+  params->width = static_cast<int32_t>(oct.width);
+  params->height = static_cast<int32_t>(oct.height);
 
-  auto* orientIn = static_cast<SIFTOrientationKeypoint*>(oct.orientationInputBuffer.contents);
+  auto* orientIn = static_cast<SIFTOrientationKeypoint*>(
+      oct.orientationInputBuffer.contents);
 
   int validCount = 0;
-  int droppedByCapacity = 0;
-  for (int k = 0; k < (int)keypoints.size(); ++k) {
-    const auto& kp = keypoints[k];
-    float x = kp.x / delta;
-    float y = kp.y / delta;
-    float sigma = kp.sigma / delta;
-    float r = std::ceil(3.0f * lambda * sigma);
-
-    if (std::floor(x - r) < minX || std::ceil(x + r) > maxX || std::floor(y - r) < minY ||
-        std::ceil(y + r) > maxY) {
+  const int num_keypoints = static_cast<int>(keypoints.size());
+  for (int k = 0; k < num_keypoints && validCount < keypoint_capacity_; ++k) {
+    const auto& detected = keypoints[k];
+    const auto& kp = detected.keypoint;
+    const int x = static_cast<int>(std::round(kp.x / delta));
+    const int y = static_cast<int>(std::round(kp.y / delta));
+    if (x < 1 || y < 1 || x >= oct.width - 1 || y >= oct.height - 1) {
       continue;
-    }
-
-    if (validCount >= static_cast<int>(oct.keypoint_capacity)) {
-      ++droppedByCapacity;
-      continue;
-    }
-
-    // Determine the scale index by finding the closest sigma.
-    int scaleIdx = 0;
-    float bestDiff = 1e30f;
-    for (int s = 0; s < (int)oct.sigmas.size(); ++s) {
-      float diff = std::abs(oct.sigmas[s] - kp.sigma);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        scaleIdx = s;
-      }
     }
 
     orientIn[validCount].index = static_cast<int32_t>(k);
-    orientIn[validCount].absoluteX = static_cast<int32_t>(kp.x);
-    orientIn[validCount].absoluteY = static_cast<int32_t>(kp.y);
-    orientIn[validCount].scale = static_cast<int32_t>(scaleIdx);
+    orientIn[validCount].absoluteX = kp.x;
+    orientIn[validCount].absoluteY = kp.y;
+    orientIn[validCount].scale = static_cast<int32_t>(detected.scale);
     orientIn[validCount].sigma = kp.sigma;
     ++validCount;
   }
-
-  if (droppedByCapacity > 0) {
-    RecordCapacityDrop("extract.orientation.octave_" + std::to_string(oct.o),
-                       "keypoints",
-                       droppedByCapacity,
-                       oct.keypoint_capacity,
-                       validCount + droppedByCapacity);
+  if (num_keypoints > keypoint_capacity_) {
+    last_status_.capacity.dropped_orientations +=
+        static_cast<int64_t>(num_keypoints - keypoint_capacity_);
   }
+  return validCount;
+}
 
-  if (validCount == 0) return true;
-
-  id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+void SiftMetalExtractorImpl::EncodeOrientations(
+    id<MTLComputeCommandEncoder> enc,
+    Octave& oct,
+    int count) {
   [enc setComputePipelineState:siftOrientationPipeline_];
   [enc setBuffer:oct.orientationOutputBuffer offset:0 atIndex:0];
   [enc setBuffer:oct.orientationInputBuffer offset:0 atIndex:1];
   [enc setBuffer:oct.orientationParamsBuffer offset:0 atIndex:2];
-  [enc setTexture:oct.gradientTextures atIndex:0];
+  [enc setTexture:oct.gaussianTextures atIndex:0];
 
-  NSUInteger maxThreads = siftOrientationPipeline_.maxTotalThreadsPerThreadgroup;
-  MTLSize tg = {maxThreads, 1, 1};
-  MTLSize gridSize = {(NSUInteger)validCount, 1, 1};
-  [enc dispatchThreads:gridSize threadsPerThreadgroup:tg];
-  [enc endEncoding];
+  MTLSize tg = {SIFT_ORIENTATION_THREADS, 1, 1};
+  MTLSize grid = {(NSUInteger)count, 1, 1};
+  [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+}
 
-  if (!WaitForCommandBuffer(cb, "extract.orientation.octave_" + std::to_string(oct.o))) {
-    return false;
-  }
-
-  // Read orientation results.
-  auto* orientOut = static_cast<SIFTOrientationResult*>(oct.orientationOutputBuffer.contents);
-  int droppedOrientations = 0;
-  int observedOrientations = 0;
-  const int maxOrient = options_.upright ? 1 : std::max(0, options_.max_num_orientations);
+void SiftMetalExtractorImpl::ReadOrientations(
+    Octave& oct,
+    int validCount,
+    const std::vector<DetectedKeypoint>& keypoints,
+    std::vector<std::pair<int, float>>* oriented) {
+  oriented->clear();
+  auto* orientOut = static_cast<SIFTOrientationResult*>(
+      oct.orientationOutputBuffer.contents);
   for (int k = 0; k < validCount; ++k) {
     auto& res = orientOut[k];
     int kpIdx = static_cast<int>(res.keypoint);
-    int count = static_cast<int>(res.count);
-    observedOrientations += count;
-    if (count > maxOrient) {
-      droppedOrientations += count - maxOrient;
+    if (kpIdx < 0 || kpIdx >= static_cast<int>(keypoints.size())) {
+      continue;
     }
-    count = std::min(count, maxOrient);
+    int count = static_cast<int>(res.count);
+    int maxOrient = options_.upright ? 1 : options_.max_num_orientations;
+    count = std::min(
+        {std::max(count, 0), maxOrient, SIFT_ORIENTATION_HISTOGRAM_BINS});
     float* oris = reinterpret_cast<float*>(&res.orientations);
     for (int i = 0; i < count; ++i) {
       float theta = options_.upright ? 0.0f : oris[i];
-      oriented.emplace_back(kpIdx, theta);
+      if (!std::isfinite(theta)) {
+        continue;
+      }
+      oriented->emplace_back(kpIdx, theta);
     }
   }
-  if (droppedOrientations > 0) {
-    last_status_.capacity.dropped_orientations += droppedOrientations;
-    std::ostringstream detail;
-    detail << "observed=" << observedOrientations << ", max_num_orientations=" << maxOrient
-           << ", dropped=" << droppedOrientations;
-    AddStatusMessage(StatusSeverity::kWarning,
-                     "extract.orientation.octave_" + std::to_string(oct.o),
-                     "Dropped orientations due to max_num_orientations limit",
-                     detail.str());
-  }
-  return true;
 }
 
-// ---------------------------------------------------------------------------
-// ComputeDescriptors
-// ---------------------------------------------------------------------------
-bool SiftMetalExtractorImpl::ComputeDescriptors(Octave& oct,
-                                                const std::vector<Keypoint>& keypoints,
-                                                const std::vector<std::pair<int, float>>& oriented,
-                                                ExtractResult* result) {
-  const int descriptor_capacity = static_cast<int>(oct.descriptor_capacity);
-  int count = std::min((int)oriented.size(), descriptor_capacity);
-  if ((int)oriented.size() > static_cast<int>(oct.descriptor_capacity)) {
-    RecordCapacityDrop("extract.descriptor.octave_" + std::to_string(oct.o),
-                       "descriptors",
-                       static_cast<int64_t>(oriented.size()) - oct.descriptor_capacity,
-                       oct.descriptor_capacity,
-                       static_cast<int64_t>(oriented.size()));
+int SiftMetalExtractorImpl::PrepareDescriptorInputs(
+    Octave& oct,
+    const std::vector<DetectedKeypoint>& keypoints,
+    const std::vector<std::pair<int, float>>& oriented) {
+  const int oriented_count = static_cast<int>(oriented.size());
+  const int count = std::min(oriented_count, descriptor_capacity_);
+  if (oriented_count > descriptor_capacity_) {
+    last_status_.capacity.dropped_descriptors +=
+        static_cast<int64_t>(oriented_count - descriptor_capacity_);
   }
-  if (count == 0) return true;
+  if (count == 0) {
+    return 0;
+  }
 
-  auto* params = static_cast<SIFTDescriptorParameters*>(oct.descriptorParamsBuffer.contents);
+  auto* params = static_cast<SIFTDescriptorParameters*>(
+      oct.descriptorParamsBuffer.contents);
   params->delta = oct.delta;
   params->scalesPerOctave = static_cast<int32_t>(oct.num_scales);
   params->width = static_cast<int32_t>(oct.width);
   params->height = static_cast<int32_t>(oct.height);
 
-  auto* descIn = static_cast<SIFTDescriptorInput*>(oct.descriptorInputBuffer.contents);
+  auto* descIn =
+      static_cast<SIFTDescriptorInput*>(oct.descriptorInputBuffer.contents);
   for (int i = 0; i < count; ++i) {
     int kpIdx = oriented[i].first;
     float theta = oriented[i].second;
-    const auto& kp = keypoints[kpIdx];
-
-    // Determine scale index.
-    int scaleIdx = 0;
-    float bestDiff = 1e30f;
-    for (int s = 0; s < (int)oct.sigmas.size(); ++s) {
-      float diff = std::abs(oct.sigmas[s] - kp.sigma);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        scaleIdx = s;
-      }
-    }
-    // Compute subScale.
-    float sigmaRatio = oct.sigmas[1] / oct.sigmas[0];
-    float subScale = std::log(kp.sigma / oct.sigmas[scaleIdx]) / std::log(sigmaRatio);
+    const auto& detected = keypoints[kpIdx];
+    const auto& kp = detected.keypoint;
 
     descIn[i].keypoint = static_cast<int32_t>(kpIdx);
-    descIn[i].absoluteX = static_cast<int32_t>(kp.x);
-    descIn[i].absoluteY = static_cast<int32_t>(kp.y);
-    descIn[i].scale = static_cast<int32_t>(scaleIdx);
-    descIn[i].subScale = subScale;
+    descIn[i].absoluteX = kp.x;
+    descIn[i].absoluteY = kp.y;
+    descIn[i].scale = static_cast<int32_t>(detected.scale);
+    descIn[i].subScale = detected.sub_scale;
     descIn[i].theta = theta;
   }
+  return count;
+}
 
-  id<MTLCommandBuffer> cb = [commandQueue_ commandBuffer];
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+void SiftMetalExtractorImpl::EncodeDescriptors(id<MTLComputeCommandEncoder> enc,
+                                               Octave& oct,
+                                               int count) {
   [enc setComputePipelineState:siftDescriptorsPipeline_];
   [enc setBuffer:oct.descriptorOutputBuffer offset:0 atIndex:0];
   [enc setBuffer:oct.descriptorInputBuffer offset:0 atIndex:1];
   [enc setBuffer:oct.descriptorParamsBuffer offset:0 atIndex:2];
-  [enc setTexture:oct.gradientTextures atIndex:0];
+  [enc setTexture:oct.gaussianTextures atIndex:0];
 
-  NSUInteger maxThreads = siftDescriptorsPipeline_.maxTotalThreadsPerThreadgroup;
-  MTLSize tg = {maxThreads, 1, 1};
-  MTLSize gridSize = {(NSUInteger)count, 1, 1};
-  [enc dispatchThreads:gridSize threadsPerThreadgroup:tg];
-  [enc endEncoding];
+  MTLSize tg = {SIFT_DESCRIPTOR_THREADS, 1, 1};
+  MTLSize grid = {(NSUInteger)count, 1, 1};
+  [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+}
 
-  if (!WaitForCommandBuffer(cb, "extract.descriptor.octave_" + std::to_string(oct.o))) {
-    return false;
-  }
-
-  // Read descriptors.
-  auto* descOut = static_cast<SIFTDescriptorResult*>(oct.descriptorOutputBuffer.contents);
+void SiftMetalExtractorImpl::ReadDescriptors(
+    Octave& oct,
+    int count,
+    const std::vector<DetectedKeypoint>& keypoints,
+    const std::vector<std::pair<int, float>>& oriented,
+    ExtractResult* result) {
+  auto* descOut =
+      static_cast<SIFTDescriptorResult*>(oct.descriptorOutputBuffer.contents);
   for (int i = 0; i < count; ++i) {
     auto& dr = descOut[i];
-    if (!dr.valid) continue;
+    if (!dr.valid) {
+      continue;
+    }
 
     int kpIdx = oriented[i].first;
-    const auto& kp = keypoints[kpIdx];
+    if (kpIdx < 0 || kpIdx >= static_cast<int>(keypoints.size()) ||
+        dr.keypoint != kpIdx || !std::isfinite(dr.theta)) {
+      continue;
+    }
+
+    bool valid_descriptor = true;
+    for (int j = 0; j < 128; ++j) {
+      if (!std::isfinite(dr.features[j]) || dr.features[j] < 0.0f) {
+        valid_descriptor = false;
+        break;
+      }
+    }
+    if (!valid_descriptor) {
+      continue;
+    }
+
+    const auto& kp = keypoints[kpIdx].keypoint;
 
     Keypoint finalKp;
-    finalKp.x = kp.x;
-    finalKp.y = kp.y;
+    finalKp.x = kp.x + 0.5f;
+    finalKp.y = kp.y + 0.5f;
     finalKp.sigma = kp.sigma;
     finalKp.orientation = dr.theta;
     result->keypoints.push_back(finalKp);
 
-    // Keep standard SIFT floats for COLMAP's normalization pipeline.
-    for (int j = 0; j < 128; ++j) {
-      result->descriptors.push_back(dr.features[j]);
-    }
+    result->descriptors.insert(
+        result->descriptors.end(), dr.features, dr.features + 128);
   }
-  return true;
 }
 
 // ===========================================================================
 // Public API
 // ===========================================================================
 
-SiftMetalExtractor::SiftMetalExtractor() : impl_(std::make_unique<SiftMetalExtractorImpl>()) {}
+SiftMetalExtractor::SiftMetalExtractor()
+    : impl_(std::make_unique<SiftMetalExtractorImpl>()) {}
 
 SiftMetalExtractor::~SiftMetalExtractor() = default;
 
-bool SiftMetalExtractor::Init(const Options& options, int max_w, int max_h) {
-  return impl_->Init(options, max_w, max_h);
+bool SiftMetalExtractor::Init(const Options& options,
+                              int max_image_width,
+                              int max_image_height) {
+  @autoreleasepool {
+    return impl_->Init(options, max_image_width, max_image_height);
+  }
 }
 
-bool SiftMetalExtractor::Extract(const uint8_t* data, int w, int h, ExtractResult* result) {
-  return impl_->Extract(data, w, h, result);
+bool SiftMetalExtractor::Extract(const uint8_t* data,
+                                 int width,
+                                 int height,
+                                 ExtractResult* result) {
+  @autoreleasepool {
+    return impl_->Extract(data, width, height, result);
+  }
 }
 
-const StatusReport& SiftMetalExtractor::LastStatus() const { return impl_->LastStatus(); }
+const StatusReport& SiftMetalExtractor::LastStatus() const {
+  return impl_->LastStatus();
+}
 
 }  // namespace sift_metal
