@@ -1,31 +1,4 @@
-# Copyright (c), ETH Zurich and UNC Chapel Hill.
-# All rights reserved.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions are met:
-#
-#     * Redistributions of source code must retain the above copyright
-#       notice, this list of conditions and the following disclaimer.
-#
-#     * Redistributions in binary form must reproduce the above copyright
-#       notice, this list of conditions and the following disclaimer in the
-#       documentation and/or other materials provided with the distribution.
-#
-#     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-#       its contributors may be used to endorse or promote products derived
-#       from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-# ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-# LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+# SPDX-License-Identifier: BSD-3-Clause
 
 import argparse
 import collections
@@ -34,7 +7,9 @@ import ctypes
 import dataclasses
 import datetime
 import functools
+import hashlib
 import itertools
+import math
 import multiprocessing
 import pickle
 import platform
@@ -44,8 +19,9 @@ import subprocess
 import sys
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -69,6 +45,15 @@ _LIBC = (
 )
 
 
+def sha256(path: Path) -> str:
+    """Returns the SHA256 hex digest of a file."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fid:
+        while chunk := fid.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _set_pdeathsig() -> None:
     """preexec_fn: ensure child process is killed if parent dies."""
     if _LIBC is not None:
@@ -82,7 +67,7 @@ def _init_pool_worker() -> None:
 
 
 def _run_with_log(
-    cmd: list, log_path: Path, check: bool = True, **kwargs
+    cmd: list, log_path: Path, check: bool = True, **kwargs: Any
 ) -> int:
     """Run a subprocess, redirecting stdout+stderr to log_path (overwrite).
 
@@ -117,8 +102,16 @@ class SceneInfo:
     sparse_gt_path: Path
     # Whether the dataset has camera priors.
     has_camera_priors: bool
+    # Image name prefixes of the cameras of a multi-camera rig, starting with
+    # the reference camera. Images with the same name after their prefix are
+    # grouped into a frame. Only used with camera priors, in which case the
+    # rig extrinsics are also derived from the GT.
+    rig_image_prefixes: list[str] = dataclasses.field(default_factory=list)
+    # Whether to keep the camera priors fixed during mapping instead of
+    # refining them.
+    fix_camera_priors: bool = False
     # Additional arguments for the COLMAP reconstruction command.
-    colmap_extra_args: list[str]
+    colmap_extra_args: list[str | Path] | None
     # Reconstruction backend. The default uses automatic_reconstructor.
     reconstruction_backend: str = "automatic"
     # Subdirectory below workspace_path containing models to evaluate.
@@ -134,6 +127,12 @@ class SceneInfo:
     image_name_to_component: dict[str, int] = dataclasses.field(
         default_factory=dict
     )
+    # Optional per-image GT depths (image name -> median positive depth in GT
+    # pose units) for the scale-free parallax guard. When empty,
+    # compute_image_depths() derives them from sparse_gt's triangulated 3D
+    # points; scene_depth serves as an optional scalar fallback.
+    image_depths: dict[str, float] = dataclasses.field(default_factory=dict)
+    scene_depth: float | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -150,6 +149,11 @@ class SceneResult:
     num_components: int
     # Number of images in the largest component.
     largest_component: int
+    # Share of GT pairs whose translation direction was scored (relative
+    # metrics only; NaN for absolute metrics or when no GT pairs exist).
+    direction_scored: float = float("nan")
+    # Number of ordered GT pairs (weights direction_scored in pooled __all__).
+    num_gt_pairs: int = 0
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -174,9 +178,17 @@ class Metrics:
     errors: npt.NDArray[np.floating] = dataclasses.field(
         default_factory=lambda: np.array([])
     )
-    # Ground-truth position accuracy (used as min_error when computing AUC).
-    # Carried so cross-dataset aggregations can pick a sensible value.
+    # Ground-truth position accuracy in meters (used as min_error for absolute
+    # AUC and to flag noise-floor-limited absolute thresholds).
     position_accuracy_gt: float = 0.0
+    # Ground-truth rotation accuracy in degrees (used to flag
+    # noise-floor-limited relative thresholds).
+    rotation_accuracy_gt: float = 0.0
+    # Share of GT pairs whose translation direction was scored (relative
+    # metrics only; NaN for absolute metrics or legacy reports).
+    direction_scored: float = float("nan")
+    # Number of ordered GT pairs (weights direction_scored in pooled __all__).
+    num_gt_pairs: int = 0
 
 
 MetricsByScene = dict[str, Metrics]
@@ -192,10 +204,10 @@ class Dataset(ABC):
         self,
         data_path: Path,
         categories: list[str],
-        scenes: list[Path],
+        scenes: Sequence[str | Path],
         run_path: Path,
         run_name: str,
-    ):
+    ) -> None:
         self.data_path = data_path
         self.categories = categories
         self.scenes = scenes
@@ -206,6 +218,12 @@ class Dataset(ABC):
     @abstractmethod
     def position_accuracy_gt(self) -> float:
         """Ground-truth position accuracy in meters."""
+        pass
+
+    @property
+    @abstractmethod
+    def rotation_accuracy_gt(self) -> float:
+        """Ground-truth rotation accuracy in degrees."""
         pass
 
     @property
@@ -235,7 +253,7 @@ class _PhaseTracker:
     """Worker-side helper that publishes the current phase for a scene to a
     shared dict. No-op when status_dict is None."""
 
-    def __init__(self, status_dict=None, scene_key: str = "") -> None:
+    def __init__(self, status_dict: Any = None, scene_key: str = "") -> None:
         self._dict = status_dict
         self._key = scene_key
 
@@ -249,7 +267,7 @@ def _scene_key(scene_info: SceneInfo) -> str:
 
 
 def _run_progress_monitor(
-    status_dict, total: int, stop_event: threading.Event
+    status_dict: Any, total: int, stop_event: threading.Event
 ) -> None:
     """Render a live progress display of in-flight scenes until stop_event is
     set. Counts entries marked "done" toward overall completion; everything
@@ -333,7 +351,12 @@ def parse_args(description: str | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--datasets",
         nargs="+",
-        default=["eth3d", "blended-mvs", "imc2023", "imc2024"],
+        default=["eth3d-undistorted", "blended-mvs", "imc2023", "imc2024"],
+        help="Datasets to evaluate by name. eth3d-undistorted uses the DSLR "
+        "JPEGs undistorted to a single centered pinhole camera and the "
+        "official undistorted rig images, eth3d-undistorted-legacy the "
+        "official undistorted DSLR images, and eth3d-distorted the distorted "
+        "DSLR JPEGs.",
     )
     parser.add_argument(
         "--categories",
@@ -470,7 +493,7 @@ def parse_args(description: str | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--feature",
         default="sift",
-        choices=["sift", "aliked", "loma", "loma128"],
+        choices=["sift", "aliked", "loma", "loma128", "flexglue"],
     )
     parser.add_argument(
         "--mapper",
@@ -481,12 +504,27 @@ def parse_args(description: str | None = None) -> argparse.Namespace:
         "--quality", default="high", choices=["low", "medium", "high"]
     )
     parser.add_argument(
+        "--max_num_features",
+        type=int,
+        default=-1,
+        help="Maximum number of features per image (non-positive: default of "
+        "the feature type and quality).",
+    )
+    parser.add_argument(
         "--uncalibrated",
         default=False,
         action="store_true",
         help="Whether to evaluate the setting of uncalibrated input cameras, "
         "even if normal setting for the dataset contains calibrated inputs. "
         "This is useful for evaluating the performance of self-calibration.",
+    )
+    parser.add_argument(
+        "--single_view_calibration",
+        default=False,
+        action="store_true",
+        help="Whether to run learned single-view calibration after "
+        "feature extraction, replacing EXIF-based intrinsics before matching "
+        "and mapping.",
     )
     parser.add_argument(
         "--filter_covisibility",
@@ -549,8 +587,23 @@ def parse_args(description: str | None = None) -> argparse.Namespace:
         default=[0.02, 0.05, 0.2, 0.5],
         help="Evaluation thresholds in meters.",
     )
+    parser.add_argument(
+        "--min_parallax_deg",
+        type=float,
+        default=0.5,
+        help="Minimum GT parallax angle in degrees (baseline / min(d_i, d_j)) "
+        "below which a pair is scored on rotation only (dt=0). Set to 0 to "
+        "disable the parallax guard and use only dataset.position_accuracy_gt.",
+    )
     args = parser.parse_args()
+    if not math.isfinite(args.min_parallax_deg) or not (
+        0.0 <= args.min_parallax_deg < 90.0
+    ):
+        parser.error("--min_parallax_deg must be finite and in [0, 90)")
     args.colmap_path = Path(args.colmap_path).resolve()
+    # Child processes run inside each scene's workspace, not the caller's cwd.
+    args.data_path = args.data_path.resolve()
+    args.run_path = args.run_path.resolve()
     if args.num_seeds is not None:
         if args.num_seeds <= 0:
             parser.error("--num_seeds must be > 0")
@@ -597,46 +650,96 @@ def parse_args(description: str | None = None) -> argparse.Namespace:
     return args
 
 
-def set_camera_priors(
-    database_path: Path, camera_priors_sparse_gt: pycolmap.Reconstruction
+def set_cameras_from_gt(
+    database_path: Path,
+    camera_priors_sparse_gt: pycolmap.Reconstruction,
+    rig_image_prefixes: Sequence[str] = (),
 ) -> None:
-    pycolmap.logging.info("Setting prior cameras from GT")
+    """Sets the cameras of all images and their sharing from GT.
 
-    with pycolmap.Database.open(str(database_path)) as database:
-        images_gt_by_name = {}
-        for image_gt in camera_priors_sparse_gt.images.values():
-            images_gt_by_name[image_gt.name] = image_gt
+    Instead of the camera sharing guessed by COLMAP during feature extraction,
+    every image is assigned to a copy of its GT camera. The rigs and frames are
+    then rewritten by apply_rig_config: a rig of GT cameras if
+    rig_image_prefixes is set (see SceneInfo), with its extrinsics derived from
+    the GT poses, and trivial rigs and frames otherwise.
+    """
+    pycolmap.logging.info("Setting prior cameras and their sharing from GT")
 
-        updated_camera_ids = set()
-        for image in database.read_all_images():
-            if image.name not in images_gt_by_name:
-                pycolmap.logging.warning(
-                    f"Not setting prior camera for image {image.name}, "
-                    "because it does not exist in GT"
+    gt_camera_ids = {
+        image.name: image.camera_id
+        for image in camera_priors_sparse_gt.images.values()
+    }
+    # Batch the many updates into one transaction.
+    with (
+        pycolmap.Database.open(str(database_path)) as database,
+        pycolmap.DatabaseTransaction(database),
+    ):
+        images = database.read_all_images()
+        missing = [
+            image.name for image in images if image.name not in gt_camera_ids
+        ]
+        if missing:
+            raise ValueError(f"Images do not exist in GT: {missing}")
+        pose_priors = database.read_all_pose_priors()
+
+        database.clear_cameras()
+        camera_ids = {}
+        for gt_camera_id in sorted(
+            {gt_camera_ids[image.name] for image in images}
+        ):
+            camera = copy.copy(camera_priors_sparse_gt.cameras[gt_camera_id])
+            camera.source = pycolmap.CameraSource.USER
+            camera_ids[gt_camera_id] = database.write_camera(camera)
+
+        data_ids = {}
+        for image in images:
+            # Drop the frame of the image, which no longer contains its new
+            # data ID until apply_rig_config rewrites the frames below.
+            updated_image = pycolmap.Image(
+                name=image.name,
+                camera_id=camera_ids[gt_camera_ids[image.name]],
+                image_id=image.image_id,
+            )
+            database.update_image(updated_image)
+            data_ids[image.image_id] = updated_image.data_id
+
+        # Pose priors refer to their image together with its camera.
+        for pose_prior in pose_priors:
+            pose_prior.corr_data_id = data_ids[pose_prior.corr_data_id.id]
+            database.update_pose_prior(pose_prior)
+
+        rig_configs, rig_sparse_gt = [], None
+        if rig_image_prefixes:
+            rig_config = pycolmap.RigConfig()
+            rig_config.cameras = [
+                pycolmap.RigConfigCamera(
+                    image_prefix=image_prefix, ref_sensor=i == 0
                 )
-                continue
-            image_gt = images_gt_by_name[image.name]
-            if image.camera_id in updated_camera_ids:
-                continue
-            camera_gt = camera_priors_sparse_gt.cameras[image_gt.camera_id]
-            camera_gt.camera_id = image.camera_id
-            camera_gt.has_prior_focal_length = True
-            database.update_camera(camera_gt)
-            updated_camera_ids.add(image.camera_id)
+                for i, image_prefix in enumerate(rig_image_prefixes)
+            ]
+            rig_configs.append(rig_config)
+            # The rig extrinsics are derived from the GT, whose rigs and frames
+            # are then also overwritten, so pass a copy of the GT.
+            # apply_rig_config also writes its cameras, which must keep the
+            # USER source of the cameras written above.
+            rig_sparse_gt = pycolmap.Reconstruction(camera_priors_sparse_gt)
+            for camera in rig_sparse_gt.cameras.values():
+                camera.source = pycolmap.CameraSource.USER
+        pycolmap.apply_rig_config(rig_configs, database, rig_sparse_gt)
 
 
 def colmap_reconstruction(
     args: argparse.Namespace,
-    workspace_path: Path,
-    image_path: Path,
+    scene_info: SceneInfo,
     camera_priors_sparse_gt: pycolmap.Reconstruction | None = None,
     covisibility_sparse_gt: pycolmap.Reconstruction | None = None,
-    colmap_extra_args: list | None = None,
     num_threads: int = 1,
     gpu_index: str = "-1",
     phase_tracker: _PhaseTracker | None = None,
 ) -> None:
     phase_tracker = phase_tracker or _PhaseTracker()
+    workspace_path = scene_info.workspace_path
+    image_path = scene_info.image_path
     workspace_path.mkdir(parents=True, exist_ok=True)
 
     database_path = workspace_path / "database.db"
@@ -700,32 +803,45 @@ def colmap_reconstruction(
         "--quality",
         args.quality,
     ]
+    if args.max_num_features > 0:
+        colmap_args += ["--max_num_features", str(args.max_num_features)]
+
+    # Learned calibration runs in the extraction step: the automatic
+    # reconstructor runs extraction and calibration sequentially in one
+    # process, so intrinsics are replaced before matching and mapping. It is
+    # intentionally not passed to the matching/sparse steps below, which would
+    # otherwise recalibrate every time they run.
+    extraction_args = [
+        "--extraction",
+        "1",
+        "--matching",
+        "0",
+        "--sparse",
+        "0",
+        "--dense",
+        "0",
+    ]
+    if args.single_view_calibration:
+        extraction_args += ["--single_view_calibration", "1"]
 
     phase_tracker.set("extraction")
     _run_with_log(
-        colmap_args
-        + (colmap_extra_args or [])
-        + [
-            "--extraction",
-            "1",
-            "--matching",
-            "0",
-            "--sparse",
-            "0",
-            "--dense",
-            "0",
-        ],
+        colmap_args + (scene_info.colmap_extra_args or []) + extraction_args,
         workspace_path / "extraction.log",
         cwd=workspace_path,
     )
 
     if camera_priors_sparse_gt is not None:
-        set_camera_priors(database_path, camera_priors_sparse_gt)
+        set_cameras_from_gt(
+            database_path,
+            camera_priors_sparse_gt,
+            scene_info.rig_image_prefixes,
+        )
 
     phase_tracker.set("matching")
     _run_with_log(
         colmap_args
-        + (colmap_extra_args or [])
+        + (scene_info.colmap_extra_args or [])
         + [
             "--extraction",
             "0",
@@ -741,14 +857,32 @@ def colmap_reconstruction(
     )
 
     if covisibility_sparse_gt is not None:
+        min_shared_points = (
+            scene_info.covisibility_min_shared_points
+            if scene_info.covisibility_min_shared_points is not None
+            else args.covisibility_min_shared_points
+        )
         filter_covisibility(
             database_path,
             covisibility_sparse_gt,
             args.covisibility_frustum_near,
             args.covisibility_frustum_far,
             args.covisibility_max_viewing_angle,
-            args.covisibility_min_shared_points,
+            min_shared_points,
         )
+
+    sparse_args = [
+        "--extraction",
+        "0",
+        "--matching",
+        "0",
+        "--sparse",
+        "1",
+        "--dense",
+        "0",
+    ]
+    if camera_priors_sparse_gt is not None and scene_info.fix_camera_priors:
+        sparse_args += ["--refine_intrinsics", "0"]
 
     # Decouple matching from sparse reconstruction, because matching will
     # initialize an OpenGL context and Mac on Apple silicon tends to assign GUI
@@ -756,18 +890,7 @@ def colmap_reconstruction(
     # performance cores.
     phase_tracker.set("reconstruction")
     _run_with_log(
-        colmap_args
-        + (colmap_extra_args or [])
-        + [
-            "--extraction",
-            "0",
-            "--matching",
-            "0",
-            "--sparse",
-            "1",
-            "--dense",
-            "0",
-        ],
+        colmap_args + (scene_info.colmap_extra_args or []) + sparse_args,
         workspace_path / "reconstruction.log",
         cwd=workspace_path,
     )
@@ -799,6 +922,10 @@ def panorama_reconstruction(
     if args.uncalibrated:
         raise ValueError(
             "Equirectangular panorama reconstruction has fixed calibration"
+        )
+    if args.single_view_calibration:
+        raise ValueError(
+            "Panorama reconstruction does not support learned calibration"
         )
 
     render_type = scene_info.reconstruction_backend.removeprefix("panorama-")
@@ -911,7 +1038,7 @@ def process_scene(
     dataset: Dataset,
     num_threads: int,
     gpu_index: str = "-1",
-    progress_status=None,
+    progress_status: Any = None,
 ) -> SceneResult:
     pycolmap.logging.info(
         f"Processing dataset={scene_info.dataset}, "
@@ -931,11 +1058,12 @@ def process_scene(
     if scene_info.reconstruction_backend == "automatic":
         colmap_reconstruction(
             args=args,
-            workspace_path=scene_info.workspace_path,
-            image_path=scene_info.image_path,
+            scene_info=scene_info,
             camera_priors_sparse_gt=(
                 sparse_gt
-                if not args.uncalibrated and scene_info.has_camera_priors
+                if not args.uncalibrated
+                and not args.single_view_calibration
+                and scene_info.has_camera_priors
                 else None
             ),
             covisibility_sparse_gt=(
@@ -945,7 +1073,6 @@ def process_scene(
                 else None
             ),
             num_threads=num_threads,
-            colmap_extra_args=scene_info.colmap_extra_args,
             gpu_index=gpu_index,
             phase_tracker=tracker,
         )
@@ -1014,6 +1141,21 @@ def process_scene(
         }
     )
 
+    # Resolve per-image GT depths once so compute_scene_errors and
+    # compute_direction_scored_ratio share the exact same parallax thresholds
+    # without scanning sparse_gt twice.
+    image_name_to_component = scene_info.image_name_to_component or {
+        image.name: 0 for image in sparse_gt.images.values()
+    }
+    image_depths: dict[str, float] = {}
+    min_parallax_deg = getattr(args, "min_parallax_deg", 0.5)
+    if args.error_type.startswith("relative") and min_parallax_deg > 0.0:
+        image_depths = _resolve_image_depths(
+            scene_info=scene_info,
+            sparse_gt=sparse_gt,
+            image_name_to_component=image_name_to_component,
+        )
+
     # The dataset turns the estimated sub-models into a flat error array. The
     # default implementation uses the set-based grouped metrics; datasets (e.g.
     # IMC2025) can customize the grouping or override the computation entirely.
@@ -1023,7 +1165,19 @@ def process_scene(
         sub_models=sub_models,
         sparse_gt=sparse_gt,
         position_accuracy_gt=position_accuracy_gt,
+        image_depths=image_depths,
     )
+
+    direction_scored = float("nan")
+    num_gt_pairs = 0
+    if args.error_type.startswith("relative"):
+        direction_scored, num_gt_pairs = compute_direction_scored_ratio(
+            sparse_gt=sparse_gt,
+            image_name_to_component=image_name_to_component,
+            min_proj_center_dist=position_accuracy_gt,
+            image_depths=image_depths,
+            min_parallax_deg=min_parallax_deg,
+        )
 
     tracker.set("finished")
     return SceneResult(
@@ -1033,6 +1187,8 @@ def process_scene(
         num_reg_images=num_reg_images,
         num_components=num_components,
         largest_component=largest_component,
+        direction_scored=direction_scored,
+        num_gt_pairs=num_gt_pairs,
     )
 
 
@@ -1053,7 +1209,7 @@ def _process_scene_with_gpu(
     args: argparse.Namespace,
     dataset: Dataset,
     num_threads: int,
-    progress_status=None,
+    progress_status: Any = None,
 ) -> SceneResult:
     scene_info, gpu_index = scene_info_and_gpu
     return process_scene(
@@ -1083,6 +1239,7 @@ def process_scenes(
     dataset: Dataset,
 ) -> MetricsByCatByScene:
     position_accuracy_gt = dataset.position_accuracy_gt
+    rotation_accuracy_gt = dataset.rotation_accuracy_gt
     error_thresholds = get_error_thresholds(args)
 
     gpu_index = _parse_gpu_index(args)
@@ -1151,13 +1308,18 @@ def process_scenes(
         if manager is not None:
             manager.shutdown()
 
+    auc_min_error = (
+        rotation_accuracy_gt
+        if args.error_type.startswith("relative")
+        else position_accuracy_gt
+    )
     metrics: MetricsByCatByScene = collections.defaultdict(dict)
     for result in results:
         metrics[result.scene_info.category][result.scene_info.scene] = Metrics(
             aucs=compute_auc(
                 result.errors,
                 error_thresholds,
-                min_error=position_accuracy_gt,
+                min_error=auc_min_error,
             ),
             recalls=compute_recall(result.errors, error_thresholds),
             error_thresholds=error_thresholds,
@@ -1168,6 +1330,9 @@ def process_scenes(
             largest_component=result.largest_component,
             errors=np.asarray(result.errors),
             position_accuracy_gt=position_accuracy_gt,
+            rotation_accuracy_gt=rotation_accuracy_gt,
+            direction_scored=result.direction_scored,
+            num_gt_pairs=result.num_gt_pairs,
         )
 
     for category in metrics:
@@ -1207,8 +1372,30 @@ def aggregate_scene_metrics(
     sum_num_reg_images = sum(m.num_reg_images for m in real)
     sum_num_components = sum(m.num_components for m in real)
     sum_largest_component = sum(m.largest_component for m in real)
-    min_pos_acc = min(m.position_accuracy_gt for m in real)
+    max_pos_acc = max(m.position_accuracy_gt for m in real)
+    max_rot_acc = max(m.rotation_accuracy_gt for m in real)
+    is_relative = error_type.startswith("relative")
     pooled_errors = np.concatenate([m.errors for m in real])
+
+    finite_dirs = [
+        m.direction_scored for m in real if math.isfinite(m.direction_scored)
+    ]
+    avg_dir = float(np.mean(finite_dirs)) if finite_dirs else float("nan")
+    total_gt_pairs = sum(
+        m.num_gt_pairs
+        for m in real
+        if math.isfinite(m.direction_scored) and m.num_gt_pairs > 0
+    )
+    pooled_dir = (
+        sum(
+            m.direction_scored * m.num_gt_pairs
+            for m in real
+            if math.isfinite(m.direction_scored) and m.num_gt_pairs > 0
+        )
+        / total_gt_pairs
+        if total_gt_pairs > 0
+        else float("nan")
+    )
 
     summary = {
         "__avg__": Metrics(
@@ -1220,14 +1407,50 @@ def aggregate_scene_metrics(
             num_reg_images=int(round(sum_num_reg_images / n)),
             num_components=int(round(sum_num_components / n)),
             largest_component=int(round(sum_largest_component / n)),
-            position_accuracy_gt=min_pos_acc,
+            position_accuracy_gt=max_pos_acc,
+            rotation_accuracy_gt=max_rot_acc,
+            direction_scored=avg_dir,
+            num_gt_pairs=int(round(total_gt_pairs / n))
+            if total_gt_pairs > 0
+            else 0,
         ),
     }
     if pooled_errors.size:
+        scene_floors = [
+            m.rotation_accuracy_gt if is_relative else m.position_accuracy_gt
+            for m in real
+            if m.errors.size
+        ]
+        min_floor = min(scene_floors) if scene_floors else 0.0
+        max_floor = max(scene_floors) if scene_floors else 0.0
+        if min_floor == max_floor:
+            pooled_aucs = compute_auc(
+                pooled_errors, error_thresholds, min_error=max_floor
+            )
+        else:
+            clamped = np.concatenate(
+                [
+                    np.where(
+                        m.errors
+                        <= (
+                            m.rotation_accuracy_gt
+                            if is_relative
+                            else m.position_accuracy_gt
+                        ),
+                        0.0,
+                        m.errors,
+                    )
+                    for m in real
+                    if m.errors.size
+                ]
+            )
+            pooled_aucs = compute_auc(clamped, error_thresholds, min_error=0.0)
+            if max_floor > 0.0:
+                pooled_aucs = np.where(
+                    error_thresholds < max_floor, np.nan, pooled_aucs
+                )
         summary["__all__"] = Metrics(
-            aucs=compute_auc(
-                pooled_errors, error_thresholds, min_error=min_pos_acc
-            ),
+            aucs=pooled_aucs,
             recalls=compute_recall(pooled_errors, error_thresholds),
             error_thresholds=error_thresholds,
             error_type=error_type,
@@ -1236,7 +1459,10 @@ def aggregate_scene_metrics(
             num_components=sum_num_components,
             largest_component=sum_largest_component,
             errors=pooled_errors,
-            position_accuracy_gt=min_pos_acc,
+            position_accuracy_gt=max_pos_acc,
+            rotation_accuracy_gt=max_rot_acc,
+            direction_scored=pooled_dir,
+            num_gt_pairs=total_gt_pairs,
         )
     return summary
 
@@ -1259,6 +1485,176 @@ def get_scores(error_type: str, metrics: Metrics) -> npt.NDArray[np.floating]:
         raise ValueError(f"Invalid error type: {error_type}")
 
 
+def compute_image_depths(
+    sparse_gt: pycolmap.Reconstruction,
+) -> dict[str, float]:
+    """Compute per-image median positive depth from GT 3D point observations.
+
+    Returns ``{image.name: median_depth}`` in GT pose units for every posed GT
+    image with at least one positive-depth 3D observation, or an empty dict
+    when sparse_gt has no triangulated 3D points.
+    """
+    if sparse_gt.num_points3D() == 0:
+        return {}
+    points3d = sparse_gt.points3D
+    image_depths: dict[str, float] = {}
+    for image in sparse_gt.images.values():
+        if not image.has_pose:
+            continue
+        cam_from_world = image.cam_from_world()
+        rot = cam_from_world.rotation.matrix()
+        trans_z = float(cam_from_world.translation[2])
+        rot_z = rot[2]
+        xyzs = [
+            points3d[p2d.point3D_id].xyz
+            for p2d in image.points2D
+            if p2d.has_point3D() and p2d.point3D_id in points3d
+        ]
+        if not xyzs:
+            continue
+        depths = np.asarray(xyzs, dtype=np.float64) @ rot_z + trans_z
+        valid = depths[np.isfinite(depths) & (depths > 0.0)]
+        if valid.size:
+            image_depths[image.name] = float(np.median(valid))
+    return image_depths
+
+
+def _resolve_image_depths(
+    scene_info: SceneInfo,
+    sparse_gt: pycolmap.Reconstruction,
+    image_name_to_component: Mapping[str, int],
+) -> dict[str, float]:
+    """Resolve per-image depths for every GT image, keeping components separate.
+
+    Uses ``scene_info.image_depths`` when provided, else computes them from
+    ``sparse_gt``. Missing images fall back to their GT component's median
+    depth, and finally to ``scene_info.scene_depth`` if provided.
+    """
+    raw = (
+        dict(scene_info.image_depths)
+        if scene_info.image_depths
+        else compute_image_depths(sparse_gt)
+    )
+    resolved: dict[str, float] = {
+        name: float(d)
+        for name, d in raw.items()
+        if math.isfinite(d) and d > 0.0
+    }
+
+    component_values: dict[int, list[float]] = collections.defaultdict(list)
+    for name, depth in resolved.items():
+        comp = image_name_to_component.get(name, OUTLIER_COMPONENT_ID)
+        if comp != OUTLIER_COMPONENT_ID:
+            component_values[comp].append(depth)
+    component_medians = {
+        comp: float(np.median(vals)) for comp, vals in component_values.items()
+    }
+
+    fallback = (
+        float(scene_info.scene_depth)
+        if scene_info.scene_depth is not None
+        and math.isfinite(scene_info.scene_depth)
+        and scene_info.scene_depth > 0.0
+        else None
+    )
+
+    for image in sparse_gt.images.values():
+        if image.name in resolved:
+            continue
+        comp = image_name_to_component.get(image.name, OUTLIER_COMPONENT_ID)
+        if comp in component_medians:
+            resolved[image.name] = component_medians[comp]
+        elif fallback is not None:
+            resolved[image.name] = fallback
+    return resolved
+
+
+def _pair_min_baseline(
+    src_name: str,
+    tgt_name: str,
+    min_proj_center_dist: float,
+    image_depths: Mapping[str, float] | None,
+    tan_parallax: float,
+) -> float:
+    """Per-pair GT baseline guard using min(d_src, d_tgt) * tan(parallax)."""
+    min_baseline = max(0.0, float(min_proj_center_dist))
+    if image_depths and tan_parallax > 0.0:
+        d_src = image_depths.get(src_name)
+        d_tgt = image_depths.get(tgt_name)
+        if (
+            d_src is not None
+            and d_tgt is not None
+            and math.isfinite(d_src)
+            and math.isfinite(d_tgt)
+        ):
+            pair_depth = min(d_src, d_tgt)
+            if pair_depth > 0.0:
+                min_baseline = max(min_baseline, pair_depth * tan_parallax)
+    return min_baseline
+
+
+def compute_direction_scored_ratio(
+    sparse_gt: pycolmap.Reconstruction,
+    image_name_to_component: dict[str, int],
+    min_proj_center_dist: float,
+    *,
+    image_depths: Mapping[str, float] | None = None,
+    min_parallax_deg: float = 0.0,
+) -> tuple[float, int]:
+    """Fraction of ordered GT pairs whose translation direction is scored."""
+    gt_centers = {
+        image.name: image.projection_center()
+        for image in sparse_gt.images.values()
+        if image.has_pose
+    }
+    names_by_component: dict[int, list[str]] = collections.defaultdict(list)
+    for name, component in image_name_to_component.items():
+        if component == OUTLIER_COMPONENT_ID or name not in gt_centers:
+            continue
+        names_by_component[component].append(name)
+
+    tan_parallax = (
+        math.tan(math.radians(min_parallax_deg))
+        if math.isfinite(min_parallax_deg) and 0.0 < min_parallax_deg < 90.0
+        else 0.0
+    )
+    floor_dist = max(0.0, float(min_proj_center_dist))
+
+    total_pairs = 0
+    scored_pairs = 0
+    for group_names in names_by_component.values():
+        m = len(group_names)
+        if m < 2:
+            continue
+        centers = np.asarray(
+            [gt_centers[name] for name in group_names], dtype=np.float64
+        )
+        diff = centers[:, np.newaxis, :] - centers[np.newaxis, :, :]
+        dist = np.linalg.norm(diff, axis=2)
+        iu, ju = np.triu_indices(m, k=1)
+        pair_dist = dist[iu, ju]
+        total_pairs += 2 * len(pair_dist)
+
+        thresholds = np.full(len(pair_dist), floor_dist, dtype=np.float64)
+        if image_depths and tan_parallax > 0.0:
+            d_vec = np.asarray(
+                [image_depths.get(name, np.nan) for name in group_names],
+                dtype=np.float64,
+            )
+            d_pair = np.minimum(d_vec[iu], d_vec[ju])
+            valid = np.isfinite(d_pair) & (d_pair > 0.0)
+            thresholds = np.where(
+                valid, np.maximum(thresholds, d_pair * tan_parallax), thresholds
+            )
+
+        scored = (pair_dist > 0.0) & (pair_dist >= thresholds)
+        scored_pairs += 2 * int(np.sum(scored))
+
+    if total_pairs == 0:
+        return float("nan"), 0
+    return scored_pairs / total_pairs, total_pairs
+
+
 def compute_rel_pose_error(
     tgt_from_src_est: pycolmap.Rigid3d,
     tgt_from_src_gt: pycolmap.Rigid3d,
@@ -1269,15 +1665,23 @@ def compute_rel_pose_error(
     dR is the geodesic rotation error and dt is the angular distance between
     the relative translation directions. If the GT baseline is shorter than
     min_proj_center_dist, the translation direction is unstable and dt is set
-    to zero, so only the rotation error is measured.
+    to zero (when the estimated translation is finite), so only rotation error
+    is measured.
     """
     estimated_from_gt = tgt_from_src_est.inverse() * tgt_from_src_gt
 
-    if np.linalg.norm(tgt_from_src_gt.translation) < min_proj_center_dist:
-        # If the cameras almost coincide, then the angular direction distance
-        # is unstable, because a small position change can cause a large
-        # rotational error. In this case, we only measure rotational error.
-        dt = 0.0
+    gt_baseline = float(np.linalg.norm(tgt_from_src_gt.translation))
+    if gt_baseline == 0.0 or gt_baseline < min_proj_center_dist:
+        # If the cameras almost coincide (or fall below the parallax guard),
+        # the angular direction distance is unstable, because a small position
+        # change can cause a large directional error. In this case, we only
+        # measure rotational error as long as the estimated translation is
+        # finite.
+        dt = (
+            0.0
+            if bool(np.all(np.isfinite(tgt_from_src_est.translation)))
+            else 180.0
+        )
     else:
         dt = vec_angular_dist_deg(
             tgt_from_src_est.translation, tgt_from_src_gt.translation
@@ -1293,6 +1697,7 @@ def compute_scene_errors(
     sub_models: list[pycolmap.Reconstruction],
     sparse_gt: pycolmap.Reconstruction,
     position_accuracy_gt: float,
+    image_depths: Mapping[str, float] | None = None,
 ) -> npt.NDArray[np.floating]:
     """Compute the flat error array for a reconstructed scene.
 
@@ -1307,11 +1712,21 @@ def compute_scene_errors(
         image.name: 0 for image in sparse_gt.images.values()
     }
     if args.error_type.startswith("relative"):
+        min_parallax_deg = getattr(args, "min_parallax_deg", 0.5)
+        resolved_depths: Mapping[str, float] | None = image_depths
+        if resolved_depths is None and min_parallax_deg > 0.0:
+            resolved_depths = _resolve_image_depths(
+                scene_info=scene_info,
+                sparse_gt=sparse_gt,
+                image_name_to_component=image_name_to_component,
+            )
         return compute_grouped_rel_errors(
             sparse_gt=sparse_gt,
             sub_models=sub_models,
             image_name_to_component=image_name_to_component,
             min_proj_center_dist=position_accuracy_gt,
+            image_depths=resolved_depths,
+            min_parallax_deg=min_parallax_deg,
         )
     elif args.error_type.startswith("absolute"):
         return compute_grouped_abs_errors(
@@ -1328,6 +1743,9 @@ def compute_grouped_rel_errors(
     sub_models: list[pycolmap.Reconstruction],
     image_name_to_component: dict[str, int],
     min_proj_center_dist: float,
+    *,
+    image_depths: Mapping[str, float] | None = None,
+    min_parallax_deg: float = 0.0,
 ) -> npt.NDArray[np.floating]:
     """Set-based relative pose errors over the graph of image pairs.
 
@@ -1379,8 +1797,17 @@ def compute_grouped_rel_errors(
     for group_names in names_by_component.values():
         gt_edges.update(itertools.permutations(group_names, 2))
 
+    tan_parallax = (
+        math.tan(math.radians(min_parallax_deg))
+        if math.isfinite(min_parallax_deg) and 0.0 < min_parallax_deg < 90.0
+        else 0.0
+    )
+
     errors: list[float] = []
-    for edge in set(tgt_from_src_est_edges) | gt_edges:
+    # Score edges in sorted order: set iteration order depends on the
+    # per-process hash seed, so an unsorted union would permute the error
+    # array from run to run.
+    for edge in sorted(set(tgt_from_src_est_edges) | gt_edges):
         src_name, tgt_name = edge
         tgt_from_src_ests = tgt_from_src_est_edges.get(edge, [])
         if edge in gt_edges:
@@ -1388,13 +1815,20 @@ def compute_grouped_rel_errors(
                 gt_cam_from_world[tgt_name]
                 * gt_cam_from_world[src_name].inverse()
             )
+            pair_min_dist = _pair_min_baseline(
+                src_name,
+                tgt_name,
+                min_proj_center_dist,
+                image_depths,
+                tan_parallax,
+            )
             if not tgt_from_src_ests:
                 # Edge in B - A: failed / fragmented registration.
                 errors.append(180.0)
             for tgt_from_src_est in tgt_from_src_ests:
                 # Edge in A n B: measure the relative pose error.
                 dt, dR = compute_rel_pose_error(
-                    tgt_from_src_est, tgt_from_src_gt, min_proj_center_dist
+                    tgt_from_src_est, tgt_from_src_gt, pair_min_dist
                 )
                 errors.append(max(dt, dR))
         else:
@@ -1579,8 +2013,11 @@ def compute_auc(
         recalls = np.r_[0, recalls]
         errors = np.r_[0, errors]
 
-    aucs = np.zeros(len(thresholds), dtype=np.float64)
+    aucs: npt.NDArray[np.float64] = np.zeros(len(thresholds), dtype=np.float64)
     for i, t in enumerate(thresholds):
+        if min_error > 0 and t < min_error:
+            aucs[i] = np.nan
+            continue
         last_index = np.searchsorted(errors, t, side="right")
         r = np.r_[recalls[:last_index], recalls[last_index - 1]]
         e = np.r_[errors[:last_index], t]
@@ -1599,7 +2036,9 @@ def compute_recall(
     if num_elems == 0:
         raise ValueError("No errors to evaluate")
 
-    recalls = np.zeros(len(thresholds), dtype=np.float64)
+    recalls: npt.NDArray[np.float64] = np.zeros(
+        len(thresholds), dtype=np.float64
+    )
     for i, t in enumerate(thresholds):
         recalls[i] = 100 * np.sum(errors <= t) / num_elems
 
@@ -1631,7 +2070,7 @@ def compute_avg_metrics(
 def diff_metrics(
     metrics_a: MetricsByDatasetByCatByScene,
     metrics_b: MetricsByDatasetByCatByScene,
-):
+) -> MetricsByDatasetByCatByScene:
     """Computes difference between two sets of metrics.
 
     Raises exception if the metrics are inconsistent.
@@ -1670,8 +2109,31 @@ def diff_metrics(
                     - metrics_b_item.num_components,
                     largest_component=metrics_a_item.largest_component
                     - metrics_b_item.largest_component,
+                    position_accuracy_gt=max(
+                        metrics_a_item.position_accuracy_gt,
+                        metrics_b_item.position_accuracy_gt,
+                    ),
+                    rotation_accuracy_gt=max(
+                        metrics_a_item.rotation_accuracy_gt,
+                        metrics_b_item.rotation_accuracy_gt,
+                    ),
                 )
     return metrics_diff
+
+
+# Thresholds at or below this multiple of GT accuracy are flagged as
+# noise-floor-limited in printed result tables.
+NOISE_FLOOR_MULTIPLIER = 2.0
+
+
+def is_threshold_noise_limited(threshold: float, metrics: Metrics) -> bool:
+    """Whether threshold lies within 2x the GT accuracy floor."""
+    accuracy = (
+        metrics.rotation_accuracy_gt
+        if metrics.error_type.startswith("relative")
+        else metrics.position_accuracy_gt
+    )
+    return accuracy > 0.0 and threshold <= NOISE_FLOOR_MULTIPLIER * accuracy
 
 
 def _is_summary_scene(scene: str) -> bool:
@@ -1691,10 +2153,8 @@ def create_result_table(
     score_type = "AUC" if is_auc else "Recall"
     score_unit = "deg" if is_relative else "cm"
     label = f"{score_type} @ X {score_unit} (%)"
-    if is_relative:
-        thresholds = first_metrics.error_thresholds
-    else:
-        thresholds = 100 * first_metrics.error_thresholds  # cm
+    raw_thresholds = first_metrics.error_thresholds
+    thresholds = raw_thresholds if is_relative else 100 * raw_thresholds  # cm
 
     column = "scenes"
     size_scenes = max(
@@ -1706,17 +2166,42 @@ def create_result_table(
             for s in c
         ),
     )
-    size_aucs = max(len(label) + 2, len(thresholds) * 7 - 1)
+    show_dir = is_relative and any(
+        math.isfinite(m.direction_scored)
+        for d in dataset_metrics.values()
+        for c in d.values()
+        for m in c.values()
+    )
+    any_noise_limited = any(
+        is_threshold_noise_limited(float(t), m)
+        for d in dataset_metrics.values()
+        for c in d.values()
+        for m in c.values()
+        for t in raw_thresholds
+    )
+    col_width = 7 if any_noise_limited else 6
+    size_aucs = max(len(label) + 2, len(thresholds) * (col_width + 1) - 1)
     size_imgs = 12
     size_comps = 12
-    size_sep = size_scenes + size_aucs + size_imgs + size_comps + 3
+    size_dir = 6
+    size_sep = (
+        size_scenes
+        + size_aucs
+        + size_imgs
+        + size_comps
+        + 3
+        + (size_dir + 1 if show_dir else 0)
+    )
     header = (
         f"{column:=^{size_scenes}} {label:=^{size_aucs}} "
         f"{'images':=^{size_imgs}} {'components':=^{size_comps}}"
+        + (f" {'dir%':=^{size_dir}}" if show_dir else "")
     )
     header += "\n" + " " * (size_scenes + 1)
-    header += " ".join(f"{str(t).rstrip('.'):^6}" for t in thresholds)
-    header += "    reg   all  num largest"
+    header += " ".join(f"{str(t).rstrip('.'):^{col_width}}" for t in thresholds)
+    header += "    reg   all  num largest" + (
+        f" {'scored':>{size_dir}}" if show_dir else ""
+    )
     text = [header]
 
     def render_block(
@@ -1748,11 +2233,29 @@ def create_result_table(
             if scene == "__all__":
                 scene = "overall"
             row += f"{scene:<{size_scenes}} "
-            row += " ".join(f"{score:>6.2f}" for score in scores)
+            cells = []
+            for score, t in zip(scores, raw_thresholds, strict=True):
+                if not math.isfinite(score):
+                    cells.append(f"{'n/a':>{col_width}}")
+                elif any_noise_limited:
+                    suffix = (
+                        "*"
+                        if is_threshold_noise_limited(float(t), metrics)
+                        else " "
+                    )
+                    cells.append(f"{score:>6.2f}{suffix}")
+                else:
+                    cells.append(f"{score:>6.2f}")
+            row += " ".join(cells)
             row += f" {metrics.num_reg_images:6d}"
             row += f"{metrics.num_images:6d}"
             row += f" {metrics.num_components:4d}"
             row += f"{metrics.largest_component:8d}"
+            if show_dir:
+                if math.isfinite(metrics.direction_scored):
+                    row += f" {100.0 * metrics.direction_scored:6.1f}"
+                else:
+                    row += f" {'n/a':>{size_dir}}"
             text.append(row)
 
     overall_scene_metrics: list[tuple[str, Metrics]] = []
@@ -1782,6 +2285,11 @@ def create_result_table(
                 error_type=first_metrics.error_type,
             ),
             header_fill="#",
+        )
+
+    if any_noise_limited:
+        text.append(
+            "\n* threshold <= 2x GT accuracy floor (noise-floor-limited)"
         )
 
     return "\n".join(text)
@@ -2026,6 +2534,18 @@ def compare_reports(
     keys = _common_scene_keys(reports_a + reports_b)
     if not keys:
         raise SystemExit("No scenes shared across all reports.")
+
+    for dataset, category, scene in keys:
+        reference = reports_a[0][dataset][category][scene]
+        for report in reports_a[1:] + reports_b:
+            metrics = report[dataset][category][scene]
+            if metrics.error_type != reference.error_type or not np.array_equal(
+                metrics.error_thresholds, reference.error_thresholds
+            ):
+                raise ValueError(
+                    "Inconsistent error thresholds or types for "
+                    f"{dataset}/{category}/{scene}"
+                )
 
     first_metrics = _first_metrics(reports_a[0])
     error_type = first_metrics.error_type

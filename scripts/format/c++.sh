@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
 
 # This script applies clang-format to C++ files in the repository.
 # By default, on non-main branches it only formats files changed relative to
@@ -6,7 +7,7 @@
 
 # Check version
 version_string=$(clang-format --version | sed -E 's/^.*(\d+\.\d+\.\d+-.*).*$/\1/')
-expected_version_string='22.1.5'
+expected_version_string='23.1.3'
 if [[ "$version_string" =~ "$expected_version_string" ]]; then
     echo "clang-format version '$version_string' matches '$expected_version_string'"
 else
@@ -16,7 +17,7 @@ fi
 
 root_folder=$(git rev-parse --show-toplevel)
 extensions_regex="\(\.cc\|\.h\|\.hpp\|\.cpp\|\.cu\)"
-path_regex="\(^src/\(colmap\|glomap\|pycolmap\).*$extensions_regex$\)\|\(benchmark/.*$extensions_regex$\)"
+path_regex="\(^src/\(colmap\|pycolmap\).*$extensions_regex$\)\|\(benchmark/.*$extensions_regex$\)"
 
 format_all=false
 if [[ "$1" == "--all" ]]; then

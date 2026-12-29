@@ -17,7 +17,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-
 CANDIDATES = {
     "cpu": (False, False),
     "metal-sift": (True, False),
@@ -84,7 +83,9 @@ def image_manifest_sha256(image_dir: Path, image_list: Path) -> tuple[str, int]:
 
 
 def command_output(command: list[str]) -> str:
-    result = subprocess.run(command, text=True, capture_output=True, check=False)
+    result = subprocess.run(
+        command, text=True, capture_output=True, check=False
+    )
     return (result.stdout + result.stderr).strip()
 
 
@@ -115,7 +116,8 @@ def database_summary(path: Path) -> dict[str, Any]:
         tables = [
             row[0]
             for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "ORDER BY name"
             )
         ]
         for table in tables:
@@ -124,7 +126,9 @@ def database_summary(path: Path) -> dict[str, Any]:
                 f"SELECT count(*) FROM {quoted}"
             ).fetchone()[0]
             logical.update(table.encode() + b"\0")
-            for row in connection.execute(f"SELECT * FROM {quoted} ORDER BY rowid"):
+            for row in connection.execute(
+                f"SELECT * FROM {quoted} ORDER BY rowid"
+            ):
                 for value in row:
                     logical.update(sqlite_value_bytes(value))
                 logical.update(b"\n")
@@ -157,7 +161,10 @@ def verify_strict(label: str, evidence: dict[str, Any]) -> list[str]:
     if evidence.get("status") != 0:
         errors.append(f"evidence status is {evidence.get('status')}")
     if metal_sift:
-        if not metal.get("siftActual") or metal.get("siftDispatchCount", 0) <= 0:
+        if (
+            not metal.get("siftActual")
+            or metal.get("siftDispatchCount", 0) <= 0
+        ):
             errors.append("Metal SIFT did not prove dispatch")
         if metal.get("siftFallbackCount") != 0:
             errors.append("Metal SIFT reported fallback")
@@ -166,7 +173,10 @@ def verify_strict(label: str, evidence: dict[str, Any]) -> list[str]:
     elif metal.get("siftDispatchCount") != 0:
         errors.append("unexpected Metal SIFT dispatch")
     if metal_matching:
-        if not metal.get("matchingActual") or metal.get("matchingDispatchCount", 0) <= 0:
+        if (
+            not metal.get("matchingActual")
+            or metal.get("matchingDispatchCount", 0) <= 0
+        ):
             errors.append("Metal matching did not prove dispatch")
         if metal.get("matchingFallbackCount") != 0:
             errors.append("Metal matching reported fallback")
@@ -183,7 +193,9 @@ def run_candidate(
     args: argparse.Namespace, label: str, repeat: int, order: int
 ) -> dict[str, Any]:
     metal_sift, metal_matching = CANDIDATES[label]
-    run_root = args.run_dir / "runs" / f"r{repeat + 1:02d}-o{order + 1:02d}-{label}"
+    run_root = (
+        args.run_dir / "runs" / f"r{repeat + 1:02d}-o{order + 1:02d}-{label}"
+    )
     run_root.mkdir(parents=True)
     evidence_path = run_root / "evidence.json"
     log_path = run_root / "run.log"
@@ -191,24 +203,42 @@ def run_candidate(
     sparse_path = run_root / "sparse"
     command = [
         str(args.colmapkit_bin),
-        "--database_path", str(database_path),
-        "--image_path", str(args.image_dir),
-        "--output_path", str(sparse_path),
-        "--image_list_path", str(args.image_list),
-        "--camera_model", args.camera_model,
-        "--max_image_size", str(args.max_image_size),
-        "--matcher", "sequential",
-        "--sequential_overlap", str(args.sequential_overlap),
-        "--num_threads", str(args.workers),
-        "--extraction_num_threads", str(args.workers),
-        "--matching_num_threads", str(args.workers),
-        "--mapper_num_threads", str(args.workers),
-        "--mapper_random_seed", str(args.mapper_random_seed),
-        "--use_metal_sift", str(int(metal_sift)),
-        "--require_metal_sift", str(int(metal_sift)),
-        "--use_metal_matching", str(int(metal_matching)),
-        "--require_metal_matching", str(int(metal_matching)),
-        "--evidence_path", str(evidence_path),
+        "--database_path",
+        str(database_path),
+        "--image_path",
+        str(args.image_dir),
+        "--output_path",
+        str(sparse_path),
+        "--image_list_path",
+        str(args.image_list),
+        "--camera_model",
+        args.camera_model,
+        "--max_image_size",
+        str(args.max_image_size),
+        "--matcher",
+        "sequential",
+        "--sequential_overlap",
+        str(args.sequential_overlap),
+        "--num_threads",
+        str(args.workers),
+        "--extraction_num_threads",
+        str(args.workers),
+        "--matching_num_threads",
+        str(args.workers),
+        "--mapper_num_threads",
+        str(args.workers),
+        "--mapper_random_seed",
+        str(args.mapper_random_seed),
+        "--use_metal_sift",
+        str(int(metal_sift)),
+        "--require_metal_sift",
+        str(int(metal_sift)),
+        "--use_metal_matching",
+        str(int(metal_matching)),
+        "--require_metal_matching",
+        str(int(metal_matching)),
+        "--evidence_path",
+        str(evidence_path),
     ]
     start_snapshot = host_snapshot()
     start = time.perf_counter()
@@ -218,8 +248,12 @@ def run_candidate(
         process = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
     outer_seconds = time.perf_counter() - start
     end_snapshot = host_snapshot()
-    evidence = json.loads(evidence_path.read_text()) if evidence_path.is_file() else {}
-    strict_errors = verify_strict(label, evidence) if evidence else ["missing evidence"]
+    evidence = (
+        json.loads(evidence_path.read_text()) if evidence_path.is_file() else {}
+    )
+    strict_errors = (
+        verify_strict(label, evidence) if evidence else ["missing evidence"]
+    )
     return {
         "label": label,
         "repeat": repeat + 1,
@@ -248,12 +282,27 @@ def balanced_schedule(labels: list[str], repeats: int) -> list[list[str]]:
 
 def write_csv(path: Path, runs: list[dict[str, Any]]) -> None:
     fields = [
-        "label", "repeat", "orderWithinRepeat", "returnCode", "strictProofPassed",
-        "outerWallSeconds", "featureExtraction", "featureMatching",
-        "mappingBundleAdjustment", "export", "total", "residentPeakBytes",
-        "registeredImages", "sparsePoints", "observations",
-        "meanReprojectionError", "metalDevice", "metalSiftDispatches",
-        "metalMatchingDispatches", "metalSiftFallbacks", "metalMatchingFallbacks",
+        "label",
+        "repeat",
+        "orderWithinRepeat",
+        "returnCode",
+        "strictProofPassed",
+        "outerWallSeconds",
+        "featureExtraction",
+        "featureMatching",
+        "mappingBundleAdjustment",
+        "export",
+        "total",
+        "residentPeakBytes",
+        "registeredImages",
+        "sparsePoints",
+        "observations",
+        "meanReprojectionError",
+        "metalDevice",
+        "metalSiftDispatches",
+        "metalMatchingDispatches",
+        "metalSiftFallbacks",
+        "metalMatchingFallbacks",
     ]
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -264,29 +313,39 @@ def write_csv(path: Path, runs: list[dict[str, Any]]) -> None:
             resources = evidence.get("resources", {})
             output = evidence.get("output", {})
             metal = evidence.get("metal", {})
-            writer.writerow({
-                "label": run["label"],
-                "repeat": run["repeat"],
-                "orderWithinRepeat": run["orderWithinRepeat"],
-                "returnCode": run["returnCode"],
-                "strictProofPassed": run["strictProofPassed"],
-                "outerWallSeconds": run["outerWallSeconds"],
-                "featureExtraction": timings.get("featureExtraction"),
-                "featureMatching": timings.get("featureMatching"),
-                "mappingBundleAdjustment": timings.get("mappingBundleAdjustment"),
-                "export": timings.get("export"),
-                "total": timings.get("total"),
-                "residentPeakBytes": resources.get("residentPeakBytes"),
-                "registeredImages": output.get("registeredImages"),
-                "sparsePoints": output.get("sparsePoints"),
-                "observations": output.get("observations"),
-                "meanReprojectionError": output.get("meanReprojectionError"),
-                "metalDevice": metal.get("deviceName"),
-                "metalSiftDispatches": metal.get("siftDispatchCount"),
-                "metalMatchingDispatches": metal.get("matchingDispatchCount"),
-                "metalSiftFallbacks": metal.get("siftFallbackCount"),
-                "metalMatchingFallbacks": metal.get("matchingFallbackCount"),
-            })
+            writer.writerow(
+                {
+                    "label": run["label"],
+                    "repeat": run["repeat"],
+                    "orderWithinRepeat": run["orderWithinRepeat"],
+                    "returnCode": run["returnCode"],
+                    "strictProofPassed": run["strictProofPassed"],
+                    "outerWallSeconds": run["outerWallSeconds"],
+                    "featureExtraction": timings.get("featureExtraction"),
+                    "featureMatching": timings.get("featureMatching"),
+                    "mappingBundleAdjustment": timings.get(
+                        "mappingBundleAdjustment"
+                    ),
+                    "export": timings.get("export"),
+                    "total": timings.get("total"),
+                    "residentPeakBytes": resources.get("residentPeakBytes"),
+                    "registeredImages": output.get("registeredImages"),
+                    "sparsePoints": output.get("sparsePoints"),
+                    "observations": output.get("observations"),
+                    "meanReprojectionError": output.get(
+                        "meanReprojectionError"
+                    ),
+                    "metalDevice": metal.get("deviceName"),
+                    "metalSiftDispatches": metal.get("siftDispatchCount"),
+                    "metalMatchingDispatches": metal.get(
+                        "matchingDispatchCount"
+                    ),
+                    "metalSiftFallbacks": metal.get("siftFallbackCount"),
+                    "metalMatchingFallbacks": metal.get(
+                        "matchingFallbackCount"
+                    ),
+                }
+            )
 
 
 def main() -> int:
@@ -297,16 +356,26 @@ def main() -> int:
     args.run_dir = args.run_dir.resolve()
     if args.repeats < 1:
         raise SystemExit("--repeats must be positive")
-    if not args.colmapkit_bin.is_file() or not os.access(args.colmapkit_bin, os.X_OK):
+    if not args.colmapkit_bin.is_file() or not os.access(
+        args.colmapkit_bin, os.X_OK
+    ):
         raise SystemExit(f"Missing executable: {args.colmapkit_bin}")
     if args.run_dir.exists() and any(args.run_dir.iterdir()):
-        raise SystemExit(f"Refusing to overwrite non-empty run dir: {args.run_dir}")
+        raise SystemExit(
+            f"Refusing to overwrite non-empty run dir: {args.run_dir}"
+        )
     args.run_dir.mkdir(parents=True, exist_ok=True)
 
-    manifest_sha, image_count = image_manifest_sha256(args.image_dir, args.image_list)
-    if args.expected_manifest_sha256 and manifest_sha != args.expected_manifest_sha256:
+    manifest_sha, image_count = image_manifest_sha256(
+        args.image_dir, args.image_list
+    )
+    if (
+        args.expected_manifest_sha256
+        and manifest_sha != args.expected_manifest_sha256
+    ):
         raise SystemExit(
-            f"Manifest mismatch: expected {args.expected_manifest_sha256}, got {manifest_sha}"
+            f"Manifest mismatch: expected {args.expected_manifest_sha256}, "
+            f"got {manifest_sha}"
         )
     source_commit = command_output(["git", "rev-parse", "HEAD"])
     source_diff = subprocess.run(
@@ -340,13 +409,18 @@ def main() -> int:
 
     for repeat, labels in enumerate(metadata["schedule"]):
         for order, label in enumerate(labels):
-            print(f"repeat {repeat + 1}/{args.repeats}, order {order + 1}: {label}", flush=True)
+            print(
+                f"repeat {repeat + 1}/{args.repeats}, "
+                f"order {order + 1}: {label}",
+                flush=True,
+            )
             run = run_candidate(args, label, repeat, order)
             metadata["runs"].append(run)
             metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
             if not run["strictProofPassed"]:
                 print(
-                    f"strict proof failed for {label}: {run['strictProofErrors']}",
+                    f"strict proof failed for {label}: "
+                    f"{run['strictProofErrors']}",
                     file=sys.stderr,
                 )
 

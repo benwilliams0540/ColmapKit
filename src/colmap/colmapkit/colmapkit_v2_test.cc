@@ -2,12 +2,11 @@
 // All rights reserved.
 
 #include "colmap/colmapkit/colmapkit.h"
-
 #include "colmap/sensor/bitmap.h"
 #include "colmap/util/testing.h"
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -133,8 +132,7 @@ TEST(ColmapKitV2, RejectsZeroAndTruncatedInputSizes) {
   EXPECT_EQ(ColmapKitRunTrackedPoseReconstructionV2(&config, &result),
             COLMAPKIT_STATUS_INVALID_ARGUMENT);
 
-  config.struct_size =
-      offsetof(ColmapKitTrackedPoseConfigV2, evidence_path);
+  config.struct_size = offsetof(ColmapKitTrackedPoseConfigV2, evidence_path);
   result = {};
   result.struct_size = sizeof(result);
   EXPECT_EQ(ColmapKitRunTrackedPoseReconstructionV2(&config, &result),
@@ -155,7 +153,8 @@ TEST(ColmapKitV2, WritesNoMoreThanCallerResultSize) {
   config.struct_size = sizeof(config);
   EXPECT_EQ(ColmapKitRunTrackedPoseReconstructionV2(&config, &guarded.result),
             COLMAPKIT_STATUS_INVALID_ARGUMENT);
-  EXPECT_TRUE(std::all_of(guarded.guard.begin(), guarded.guard.end(),
+  EXPECT_TRUE(std::all_of(guarded.guard.begin(),
+                          guarded.guard.end(),
                           [](uint8_t value) { return value == 0xa5; }));
 
   GuardedPriorResult prior_guarded;
@@ -166,7 +165,8 @@ TEST(ColmapKitV2, WritesNoMoreThanCallerResultSize) {
   prior.struct_size = sizeof(prior);
   EXPECT_EQ(ColmapKitRunRGBGaussianPriorV2(&prior, &prior_guarded.result),
             COLMAPKIT_STATUS_INVALID_ARGUMENT);
-  EXPECT_TRUE(std::all_of(prior_guarded.guard.begin(), prior_guarded.guard.end(),
+  EXPECT_TRUE(std::all_of(prior_guarded.guard.begin(),
+                          prior_guarded.guard.end(),
                           [](uint8_t value) { return value == 0x5a; }));
 }
 
@@ -178,10 +178,10 @@ TEST(ColmapKitV2, SupportsMinimumOutputPrefixWithoutOverwritingCanary) {
   } output{offsetof(TinyResult, canary), 0, 0x1122334455667788ULL};
   ColmapKitTrackedPoseConfigV2 config{};
   config.struct_size = sizeof(config);
-  EXPECT_EQ(ColmapKitRunTrackedPoseReconstructionV2(
-                &config,
-                reinterpret_cast<ColmapKitTrackedPoseResultV2*>(&output)),
-            COLMAPKIT_STATUS_INVALID_ARGUMENT);
+  EXPECT_EQ(
+      ColmapKitRunTrackedPoseReconstructionV2(
+          &config, reinterpret_cast<ColmapKitTrackedPoseResultV2*>(&output)),
+      COLMAPKIT_STATUS_INVALID_ARGUMENT);
   EXPECT_EQ(output.struct_size, offsetof(TinyResult, canary));
   EXPECT_EQ(output.canary, 0x1122334455667788ULL);
 }

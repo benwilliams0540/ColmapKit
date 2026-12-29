@@ -1,19 +1,15 @@
 # ColmapKit Facade Notes
 
-Date: 2026-07-28
+Date: 2026-12-28
 
 `ColmapKit` is the first native-library seam for embedding COLMAP sparse
 reconstruction in Apple apps such as Splats. It is intentionally a narrow C ABI
 instead of a Swift-facing C++ API.
 
 For this evidence slice, the authoritative Metal/runtime status is in
-[colmapkit_metal_runtime.md](colmapkit_metal_runtime.md), and the current default
-recommendation is:
-
-- Proven: CPU ColmapKit sparse reconstruction parity (synthetic fixture metrics match CLI).
-- Not yet proven: non-fallback Metal matcher execution in this packaging/runtime slice.
-- Pending: SiftMetal extraction remains experimental and is not the Splats default embedded path.
-- Planned default embedded path: CPU SIFT + CPU matching, then evaluate Metal matching once non-fallback execution is proven.
+[colmapkit_metal_runtime.md](colmapkit_metal_runtime.md). Splats on macOS uses
+Metal SIFT extraction with CPU matching. Affine shape estimation and domain size
+pooling run on the CPU extractor.
 
 ## Implemented Surface
 
@@ -46,8 +42,9 @@ ColmapKitStatus ColmapKitRunSparseReconstruction(
 It runs:
 
 1. SIFT feature extraction.
-2. Sequential, exhaustive, or spatial matching.
-3. Incremental mapping through `RunIncrementalMapperImpl`.
+2. Sequential, exhaustive, spatial, or imported-pair matching.
+3. Incremental mapping through `RunIncrementalMapperImpl`, or from approximate
+   camera poses (see below).
 4. Optional sparse text export alongside COLMAP's sparse binary output.
 
 The result reports model count, largest model index, registered image count,
@@ -67,12 +64,9 @@ Progress uses the existing callback ABI and stages:
 
 `ColmapKitProgressEvent` is unchanged from the v0.2.0 ABI. Feature extraction
 reports images processed against the known image total and includes the most
-recent image name in `detail`. Sequential and exhaustive matching report image
-pairs processed against an exact pair total. Spatial matching reports a
-monotonic processed-pair count with `total == 0`, because its distance-filtered
-pair total is not known until generation completes. Mapping reports the number
-of unique registered images across retained models against the mapper input
-image count.
+recent image name in `detail`. Every matcher reports image pairs processed
+against an exact pair total. Mapping reports the number of unique registered
+images across retained models against the mapper input image count.
 
 Each long stage emits an explicit `0 / total` start event and a final event.
 Intermediate extraction and matching state is collected by their controller
@@ -84,6 +78,45 @@ UI-thread assumption.
 
 The callback message pointers are valid only during the callback invocation.
 Callers that need to keep messages must copy them.
+
+### Pairing, position, and pose inputs (ABI version 3)
+
+The fields after `evidence_path` in `ColmapKitSparseReconstructionConfig` are
+append-only. A caller compiled against version 2 passes `struct_size == 168` and
+behaves as before; `sparse_reconstruction_abi_version` in the result says which
+version ran. Only the exact released sizes are accepted.
+
+| Field | File format | Effect |
+| --- | --- | --- |
+| `match_list_path` | `IMAGE_NAME1 IMAGE_NAME2` | With `COLMAPKIT_MATCHER_IMPORTED_PAIRS`, only these pairs are matched. |
+| `single_camera_per_folder` | | Images in the same sub-folder share one camera. Excludes `single_camera`. |
+| `position_prior_path` | `IMAGE_NAME LAT LON ALT` | WGS84 positions, stored as pose priors before matching. `COLMAPKIT_MATCHER_SPATIAL` pairs images by them. |
+| `initial_pose_path` | `IMAGE_NAME QW QX QY QZ TX TY TZ` | Approximate camera-from-world poses to start mapping from. |
+| `snapshot_path`, `snapshot_frames_freq` | | Writes the model placed so far during mapping. |
+
+Files are UTF-8 with one entry per line. Blank lines and `#` comments are
+skipped. Image names are relative to `image_path` and cannot contain spaces. A
+line that does not parse is an `INVALID_ARGUMENT` that names the line. Pairs
+that name an unknown image are skipped, and a list without any known pair fails
+before matching.
+
+Position priors only choose pairs. They do not constrain bundle adjustment and
+do not georeference the result.
+
+Initial poses do not need to cover every image: at least three must be listed,
+and the other images are registered incrementally afterwards. The listed cameras
+are triangulated from the verified matches, refined, and handed to the
+incremental pipeline. The result is then aligned back to the listed poses, so it
+keeps the caller's world frame and scale. Poses from a phone's motion tracking
+or from an earlier reconstruction are typical sources. They make the frame
+predictable; they do not make mapping noticeably faster.
+
+Snapshots are complete binary models in sub-folders whose names sort by time.
+The facade never deletes them. The progress callback runs on the thread that
+writes them, so it can safely delete older ones.
+
+The result adds `verified_image_pairs`, `imported_position_priors`, and
+`seeded_images`. The same numbers are in the evidence JSON.
 
 ### Sparse-model post-processing
 

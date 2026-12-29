@@ -24,6 +24,7 @@ static inline void omp_set_lock(omp_lock_t*) {}
 static inline void omp_set_max_active_levels(int) {}
 static inline void omp_set_nested(int) {}
 static inline void omp_set_num_threads(int) {}
+static inline int omp_test_lock(omp_lock_t*) { return 1; }
 static inline void omp_unset_lock(omp_lock_t*) {}
 
 #ifdef __cplusplus

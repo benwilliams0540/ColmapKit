@@ -68,8 +68,8 @@ The same automatic reconstruction can be run from the command-line, without the
 GUI, using the ``automatic_reconstructor`` command, which produces the identical
 workspace layout shown above::
 
-    colmap automatic_reconstructor \\
-        --workspace_path path/to/project \\
+    colmap automatic_reconstructor \
+        --workspace_path path/to/project \
         --image_path path/to/project/images
 
 The following sections give general recommendations and describe the
@@ -330,21 +330,26 @@ matching modes, which are intended for different input scenarios:
   other. This matching mode has built-in loop detection based on a vocabulary
   tree, where every N-th image (``--SequentialMatching.loop_detection_period``)
   is matched against its visually most similar images
-  (``--SequentialMatching.loop_detection_num_images``). Note that image
-  file names must be ordered sequentially (e.g., ``image0001.jpg``,
+  (``--SequentialMatching.loop_detection_num_images``). Retrieved images can
+  be restricted to those that are sufficiently far from the query in the
+  sequence (``--SequentialMatching.loop_detection_min_index_distance``), so
+  that nearby images do not consume the loop detection budget. A value of zero
+  disables this restriction. Note that image file names must be ordered
+  sequentially (e.g., ``image0001.jpg``,
   ``image0002.jpg``, etc.). The order in the database is not relevant, since the
   images are explicitly ordered according to their file names. Note that loop
   detection requires a pre-trained vocabulary tree. A default tree will be
-  automatically downloaded and cached. More trees are available and can be
-  downloaded from https://demuc.de/colmap/. In case rigs and frames are
+  automatically downloaded and cached. More trees are available on
+  https://github.com/colmap/colmap/releases. In case rigs and frames are
   configured appropriately in the database, sequential matching will
   automatically match all images in consecutive frames against each other.
 
 - **Vocabulary Tree Matching**: In this matching mode [schoenberger16vote]_,
   every image is matched against its visual nearest neighbors using a vocabulary
   tree with spatial re-ranking. This is the recommended matching mode for large
-  image collections (several thousands). This requires a pre-trained vocabulary
-  tree, that can be downloaded from https://demuc.de/colmap/.
+  image collections (several thousands). A default pre-trained vocabulary tree
+  is automatically downloaded and cached; additional trees are available on
+  https://github.com/colmap/colmap/releases.
 
 - **Spatial Matching**: This matching mode matches every image against its
   spatial nearest neighbors. Spatial locations can be manually set in the
@@ -450,8 +455,9 @@ COLMAP provides several export options for further processing. For full
 flexibility, it is recommended to export the reconstruction in COLMAP's data
 format by choosing ``File > Export model`` to export the currently viewed model
 or ``File > Export all models`` to export all reconstructed models. The model is
-exported in the selected folder using separate text files for the reconstructed
-cameras, images, and points. When exporting in COLMAP's data format, you can
+exported in the selected folder using separate files for the reconstructed
+rigs, cameras, frames, images, and 3D points (binary by default, or text via
+``File > Export model as text``). When exporting in COLMAP's data format, you can
 re-import the reconstruction for later visualization, image undistortion, or to
 continue an existing reconstruction from where it left off (e.g., after importing
 and matching new images). To import a model, choose ``File > Import model`` and
@@ -473,7 +479,8 @@ of the input images, MVS can now recover denser scene geometry. COLMAP has an
 integrated dense reconstruction pipeline to produce depth and normal maps for
 all registered images, to fuse the depth and normal maps into a dense point
 cloud with normal information, and to finally estimate a dense surface from the
-fused point cloud using Poisson [kazhdan2013]_ or Delaunay reconstruction.
+fused point cloud using Poisson [kazhdan2013]_, Delaunay, or advancing front
+[cohen-steiner2004]_ reconstruction.
 Optionally, the resulting meshes can be simplified using the ``mesh_simplifier``
 command to reduce the number of faces while preserving the overall shape. The
 meshes can also be textured using the ``mesh_texturer`` command, which produces
@@ -488,7 +495,8 @@ compute the depth and normal maps using ``stereo``, third to ``fuse`` the depth
 and normal maps into a point cloud, followed by a final, optional point cloud
 ``meshing`` step. These steps are also available from the command-line as the
 ``image_undistorter``, ``patch_match_stereo``, ``stereo_fusion``, and
-``poisson_mesher`` / ``delaunay_mesher`` commands, respectively. During the
+``poisson_mesher`` / ``delaunay_mesher`` / ``advancing_front_mesher`` commands,
+respectively. During the
 stereo reconstruction process, the display might
 freeze due to heavy compute load and, if your GPU does not have enough memory,
 the reconstruction process might crash ungracefully. Please refer to the FAQ
@@ -517,8 +525,8 @@ sample shell scripts in the undistortion output folder on how to run CMVS in
 combination with COLMAP or PMVS2. Moreover, there are a number of external
 libraries that support COLMAP's output:
 
-- `CMVS/PMVS <http://www.di.ens.fr/pmvs/>`_ [furukawa10]_
-- `CMP-MVS <http://ptak.felk.cvut.cz/sfmservice/websfm.pl>`_ [jancosek11]_
+- CMVS/PMVS [furukawa10]_
+- CMP-MVS [jancosek11]_
 - `Line3D++ <https://github.com/manhofer/Line3Dpp>`_ [hofer16]_.
 
 
@@ -537,13 +545,14 @@ database are only effective after clicking ``Save``.
 
 To share intrinsic camera parameters between arbitrary groups of images, select
 one or more images, choose ``Set camera`` and set the ``camera_id``,
-which corresponds to the unique ``camera_id`` column in the cameras table. You can
-also add new cameras with specific parameters. By setting the
-``prior_focal_length`` flag to 0 or 1, you can give a hint whether the
-reconstruction algorithm should trust the focal length value. In case of a prior
-lab calibration, you should set this value to 1. Without prior knowledge about
-the focal length, it is recommended to set this value to ``1.25 *
-max(width_in_px, height_in_px)``.
+which corresponds to the ``camera_id`` column in the cameras table. You can
+also add new cameras with specific parameters. By setting the ``source`` column
+(e.g., ``GUESS``, ``EXIF``, or ``USER``), you can indicate the origin of the
+calibration and whether the reconstruction algorithm should trust the focal
+length value. In case of a prior lab calibration, you should set ``source`` to
+``USER``. Without prior knowledge about the focal length, it is recommended to
+set the focal length to ``1.25 * max(width_in_px, height_in_px)`` and
+``source`` to ``GUESS``.
 
 The database management tool has only limited functionality and, for full
 control over the data, you must directly modify the SQLite database (see

@@ -1,39 +1,14 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/feature/matcher.h"
 
 #include "colmap/feature/aliked.h"
 #include "colmap/feature/extractor.h"
+#include "colmap/feature/flexglue.h"
 #include "colmap/feature/loma.h"
 #include "colmap/feature/onnx_matchers.h"
 #include "colmap/feature/sift.h"
+#include "colmap/util/testing.h"
 
 #include <gtest/gtest.h>
 
@@ -127,7 +102,34 @@ TEST(FeatureMatchingOptions, Check) {
 
   for (const auto type : types) {
     options.type = type;
-    EXPECT_TRUE(options.Check());
+    EXPECT_EQ(options.Check(), FeatureMatcher::IsSupported(type));
+  }
+
+  options.type = FeatureMatcherType::FLEXGLUE;
+  options.flexglue->image_path = CreateTestDir().string();
+  EXPECT_EQ(options.Check(),
+            FeatureMatcher::IsSupported(FeatureMatcherType::FLEXGLUE));
+}
+
+TEST(FeatureMatcher, IsSupported) {
+  EXPECT_FALSE(FeatureMatcher::IsSupported(FeatureMatcherType::UNDEFINED));
+  EXPECT_TRUE(FeatureMatcher::IsSupported(FeatureMatcherType::SIFT_BRUTEFORCE));
+#ifdef COLMAP_ONNX_ENABLED
+  constexpr bool kOnnxSupported = true;
+#else
+  constexpr bool kOnnxSupported = false;
+#endif
+  for (const auto type : {FeatureMatcherType::SIFT_LIGHTGLUE,
+                          FeatureMatcherType::ALIKED_BRUTEFORCE,
+                          FeatureMatcherType::ALIKED_LIGHTGLUE,
+                          FeatureMatcherType::LOMA_BRUTEFORCE,
+                          FeatureMatcherType::LOMA_B,
+                          FeatureMatcherType::LOMA_B128,
+                          FeatureMatcherType::LOMA_R,
+                          FeatureMatcherType::LOMA_L,
+                          FeatureMatcherType::LOMA_G,
+                          FeatureMatcherType::FLEXGLUE}) {
+    EXPECT_EQ(FeatureMatcher::IsSupported(type), kOnnxSupported);
   }
 }
 

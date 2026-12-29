@@ -2,9 +2,6 @@
 
 #include "colmap/colmapkit/colmapkit.h"
 
-#include <Eigen/Core>
-#include <Eigen/Geometry>
-
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -16,12 +13,16 @@
 #include <string>
 #include <vector>
 
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+
 namespace {
 
 Eigen::Matrix4d ARKitWorldFromCamera(size_t index, size_t count) {
-  const double fraction = count == 1 ? 0.0 : static_cast<double>(index) / (count - 1);
-  const Eigen::Vector3d center(-0.65 + 1.3 * fraction,
-                               0.04 * std::sin(static_cast<double>(index)), 0.0);
+  const double fraction =
+      count == 1 ? 0.0 : static_cast<double>(index) / (count - 1);
+  const Eigen::Vector3d center(
+      -0.65 + 1.3 * fraction, 0.04 * std::sin(static_cast<double>(index)), 0.0);
   const Eigen::Vector3d target(0.0, 0.0, 4.6);
   const Eigen::Vector3d z = (target - center).normalized();
   const Eigen::Vector3d x = z.cross(Eigen::Vector3d::UnitY()).normalized();
@@ -157,7 +158,8 @@ int main(int argc, char** argv) {
   }
 
   const std::string ply = (output_dir / "init.ply").string();
-  const std::string prior_evidence = (output_dir / "prior-evidence.json").string();
+  const std::string prior_evidence =
+      (output_dir / "prior-evidence.json").string();
   ColmapKitRGBPriorConfigV2 prior{};
   prior.struct_size = sizeof(prior);
   prior.images = images.data();
@@ -197,7 +199,8 @@ int main(int argc, char** argv) {
             << "registered_images=" << tracked_result.registered_images << '\n'
             << "sparse_points=" << tracked_result.sparse_points << '\n'
             << "output_gaussians=" << prior_result.output_gaussians << '\n'
-            << "densification_ratio=" << prior_result.densification_ratio << '\n'
+            << "densification_ratio=" << prior_result.densification_ratio
+            << '\n'
             << "ply_sha256=" << prior_result.output_ply_sha256 << '\n';
   return 0;
 }

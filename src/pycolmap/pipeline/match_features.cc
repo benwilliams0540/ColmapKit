@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/controllers/feature_matching.h"
 #include "colmap/controllers/pairing.h"
 #include "colmap/estimators/two_view_geometry.h"
@@ -14,6 +16,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <type_traits>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -22,16 +25,40 @@ using namespace colmap;
 using namespace pybind11::literals;
 namespace py = pybind11;
 
-template <typename PairingOptions,
-          std::unique_ptr<Thread> MatcherFactory(const PairingOptions&,
-                                                 const FeatureMatchingOptions&,
-                                                 const TwoViewGeometryOptions&,
-                                                 const std::filesystem::path&)>
-void MatchFeatures(const std::filesystem::path& database_path,
-                   FeatureMatchingOptions matching_options,
-                   const PairingOptions& pairing_options,
-                   const TwoViewGeometryOptions& verification_options,
-                   const Device device) {
+// Some matcher factories take an optional progress callback as last parameter.
+// Default arguments are not part of a function's type, so the factory type is
+// deduced here and the empty callback is passed explicitly.
+template <typename PairingOptions, auto MatcherFactory>
+std::unique_ptr<Thread> CreateMatcher(
+    const PairingOptions& pairing_options,
+    const FeatureMatchingOptions& matching_options,
+    const TwoViewGeometryOptions& verification_options,
+    const std::filesystem::path& database_path) {
+  if constexpr (std::is_invocable_v<decltype(MatcherFactory),
+                                    const PairingOptions&,
+                                    const FeatureMatchingOptions&,
+                                    const TwoViewGeometryOptions&,
+                                    const std::filesystem::path&,
+                                    FeatureMatchingProgressCallback>) {
+    return MatcherFactory(pairing_options,
+                          matching_options,
+                          verification_options,
+                          database_path,
+                          FeatureMatchingProgressCallback());
+  } else {
+    return MatcherFactory(
+        pairing_options, matching_options, verification_options, database_path);
+  }
+}
+
+template <typename PairingOptions, auto MatcherFactory>
+void MatchFeatures(
+    const std::filesystem::path& database_path,
+    FeatureMatchingOptions matching_options,
+    const PairingOptions& pairing_options,
+    const TwoViewGeometryOptions& verification_options,
+    const Device device,
+    const std::shared_ptr<CancellationToken>& cancellation_token) {
   THROW_CHECK_FILE_EXISTS(database_path);
   try {
     py::cast(pairing_options).attr("check").attr("__call__")();
@@ -45,15 +72,20 @@ void MatchFeatures(const std::filesystem::path& database_path,
   THROW_CHECK(matching_options.Check());
 
   py::gil_scoped_release release;
-  std::unique_ptr<Thread> matcher = MatcherFactory(
-      pairing_options, matching_options, verification_options, database_path);
+  std::unique_ptr<Thread> matcher =
+      CreateMatcher<PairingOptions, MatcherFactory>(pairing_options,
+                                                    matching_options,
+                                                    verification_options,
+                                                    database_path);
   matcher->Start();
-  PyWait(matcher.get());
+  PyWait(matcher.get(), cancellation_token);
 }
 
-void VerifyMatches(const std::filesystem::path& database_path,
-                   const std::filesystem::path& pairs_path,
-                   const TwoViewGeometryOptions& verification_options) {
+void VerifyMatches(
+    const std::filesystem::path& database_path,
+    const std::filesystem::path& pairs_path,
+    const TwoViewGeometryOptions& verification_options,
+    const std::shared_ptr<CancellationToken>& cancellation_token) {
   THROW_CHECK_FILE_EXISTS(database_path);
   THROW_CHECK_FILE_EXISTS(pairs_path);
   py::gil_scoped_release release;  // verification is multi-threaded
@@ -67,20 +99,22 @@ void VerifyMatches(const std::filesystem::path& database_path,
   std::unique_ptr<Thread> matcher = CreateImagePairsFeatureMatcher(
       pairing_options, matching_options, verification_options, database_path);
   matcher->Start();
-  PyWait(matcher.get());
+  PyWait(matcher.get(), cancellation_token);
 }
 
-void GeometricVerification(const std::filesystem::path& database_path,
-                           const GeometricVerifierOptions& verifier_options,
-                           const ExistingMatchedPairingOptions& pairing_options,
-                           const TwoViewGeometryOptions& geometry_options) {
+void GeometricVerification(
+    const std::filesystem::path& database_path,
+    const GeometricVerifierOptions& verifier_options,
+    const ExistingMatchedPairingOptions& pairing_options,
+    const TwoViewGeometryOptions& geometry_options,
+    const std::shared_ptr<CancellationToken>& cancellation_token) {
   THROW_CHECK_FILE_EXISTS(database_path);
 
   py::gil_scoped_release release;  // verification is multi-threaded
   std::unique_ptr<Thread> verifier = CreateGeometricVerifier(
       verifier_options, pairing_options, geometry_options, database_path);
   verifier->Start();
-  PyWait(verifier.get());
+  PyWait(verifier.get(), cancellation_token);
 }
 
 void GuidedGeometricVerification(
@@ -88,15 +122,19 @@ void GuidedGeometricVerification(
     const std::filesystem::path& database_path,
     const ExistingMatchedPairingOptions& pairing_options,
     const TwoViewGeometryOptions& geometry_options,
-    int num_threads = -1) {
+    int num_threads,
+    const std::shared_ptr<CancellationToken>& cancellation_token) {
   THROW_CHECK_FILE_EXISTS(database_path);
 
   py::gil_scoped_release release;  // verification is multi-threaded
+  PyInterruptChecker interrupt_checker(cancellation_token);
   RunGuidedGeometricVerifierImpl(reconstruction,
                                  database_path,
                                  pairing_options,
                                  geometry_options,
-                                 num_threads);
+                                 num_threads,
+                                 interrupt_checker.Callback());
+  interrupt_checker.CheckAndThrow();
 }
 
 void BindMatchFeatures(py::module& m) {
@@ -194,6 +232,12 @@ void BindMatchFeatures(py::module& m) {
                          "detection. This number should be significantly "
                          "larger than the sequential matching overlap.")
           .def_readwrite(
+              "loop_detection_min_index_distance",
+              &SequentialPairingOptions::loop_detection_min_index_distance,
+              "The minimum image index distance between a loop detection "
+              "query and a retrieved image. The index is determined by the "
+              "sequential image order. Set to 0 to disable this restriction.")
+          .def_readwrite(
               "loop_detection_num_nearest_neighbors",
               &SequentialPairingOptions::loop_detection_num_nearest_neighbors,
               "Number of nearest neighbors to retrieve per query feature.")
@@ -270,6 +314,7 @@ void BindMatchFeatures(py::module& m) {
                 TwoViewGeometryOptions(),
                 "TwoViewGeometryOptions()"),
       "device"_a = Device::AUTO,
+      "cancellation_token"_a = py::none(),
       "Exhaustive feature matching");
 
   m.def("match_spatial",
@@ -285,6 +330,7 @@ void BindMatchFeatures(py::module& m) {
                   TwoViewGeometryOptions(),
                   "TwoViewGeometryOptions()"),
         "device"_a = Device::AUTO,
+        "cancellation_token"_a = py::none(),
         "Spatial feature matching");
 
   m.def("match_vocabtree",
@@ -300,6 +346,7 @@ void BindMatchFeatures(py::module& m) {
                   TwoViewGeometryOptions(),
                   "TwoViewGeometryOptions()"),
         "device"_a = Device::AUTO,
+        "cancellation_token"_a = py::none(),
         "Vocab tree feature matching");
 
   m.def(
@@ -316,6 +363,7 @@ void BindMatchFeatures(py::module& m) {
                 TwoViewGeometryOptions(),
                 "TwoViewGeometryOptions()"),
       "device"_a = Device::AUTO,
+      "cancellation_token"_a = py::none(),
       "Sequential feature matching");
 
   m.def("match_image_pairs",
@@ -331,6 +379,7 @@ void BindMatchFeatures(py::module& m) {
                   TwoViewGeometryOptions(),
                   "TwoViewGeometryOptions()"),
         "device"_a = Device::AUTO,
+        "cancellation_token"_a = py::none(),
         "Match features between image pairs specified in a file");
 
   m.def("verify_matches",
@@ -339,6 +388,7 @@ void BindMatchFeatures(py::module& m) {
         "pairs_path"_a,
         py::arg_v(
             "options", TwoViewGeometryOptions(), "TwoViewGeometryOptions()"),
+        "cancellation_token"_a = py::none(),
         "Run geometric verification of the matches");
 
   m.def("geometric_verification",
@@ -353,6 +403,7 @@ void BindMatchFeatures(py::module& m) {
         py::arg_v("two_view_geometry_options",
                   TwoViewGeometryOptions(),
                   "TwoViewGeometryOptions()"),
+        "cancellation_token"_a = py::none(),
         "Run geometric verification on all image pairs in the database");
 
   m.def("guided_geometric_verification",
@@ -366,6 +417,7 @@ void BindMatchFeatures(py::module& m) {
                   TwoViewGeometryOptions(),
                   "TwoViewGeometryOptions()"),
         py::arg("num_threads") = -1,
+        "cancellation_token"_a = py::none(),
         "Run geometric verification given an existing colmap reconstruction on "
         "all image pairs in the database");
 

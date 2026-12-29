@@ -568,6 +568,18 @@ TEST(FrameFeatureImportV1, AtomicPublishNeverOverwritesRacingOutput) {
   }
 }
 
+// Apple's system SQLite keeps the -wal and -shm files after the last connection
+// closes, whereas other builds delete them. An empty -wal holds no data, so the
+// files can be removed to get the sidecar-free database the import requires.
+void RemoveEmptySidecars(const std::filesystem::path& database_path) {
+  const std::filesystem::path wal_path = database_path.string() + "-wal";
+  if (std::filesystem::exists(wal_path)) {
+    ASSERT_EQ(std::filesystem::file_size(wal_path), 0);
+    std::filesystem::remove(wal_path);
+  }
+  std::filesystem::remove(database_path.string() + "-shm");
+}
+
 TEST(FrameFeatureImportV1, CopiesOnlyEmptyClosedBaseDatabase) {
   ImportFixture fixture;
   const std::vector<ExtractedFrame> frames = {fixture.Extract(1, 1, 1)};
@@ -577,6 +589,7 @@ TEST(FrameFeatureImportV1, CopiesOnlyEmptyClosedBaseDatabase) {
     auto database = Database::Open(empty_base);
     database->Close();
   }
+  RemoveEmptySidecars(empty_base);
   const std::string empty_base_hash = HashFile(empty_base);
   const std::string copied_output =
       (fixture.directory / "copied.ckseal").string();
@@ -599,6 +612,7 @@ TEST(FrameFeatureImportV1, CopiesOnlyEmptyClosedBaseDatabase) {
     database->WriteCamera(camera);
     database->Close();
   }
+  RemoveEmptySidecars(nonempty_base);
   const std::string nonempty_hash = HashFile(nonempty_base);
   const std::string rejected_output =
       (fixture.directory / "rejected.ckseal").string();

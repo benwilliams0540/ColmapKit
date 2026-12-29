@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
 
 # This script runs the ruff Python formatter on the repository.
 # By default, on non-main branches it only formats files changed relative to
@@ -6,7 +7,7 @@
 
 # Check version
 version_string=$(ruff --version | sed -E 's/^.*(\d+\.\d+-.*).*$/\1/')
-expected_version_string='0.15.20'
+expected_version_string='0.16.10'
 if [[ "$version_string" =~ "$expected_version_string" ]]; then
     echo "ruff version '$version_string' matches '$expected_version_string'"
 else
@@ -51,5 +52,5 @@ fi
 num_files=$(echo "$all_files" | wc -l)
 echo "Formatting ${num_files} files"
 
-echo "$all_files" | tr '\n' '\0' | xargs -0 ruff format --config "${root_folder}/ruff.toml"
-echo "$all_files" | tr '\n' '\0' | xargs -0 ruff check --config "${root_folder}/ruff.toml" --fix
+echo "$all_files" | tr '\n' '\0' | xargs -0 ruff format
+echo "$all_files" | tr '\n' '\0' | xargs -0 ruff check --fix

@@ -10,18 +10,22 @@
 #define SIFTOrientation_h
 
 #define SIFT_ORIENTATION_HISTOGRAM_BINS 36
+// Threads per keypoint threadgroup in the siftOrientation kernel.
+#define SIFT_ORIENTATION_THREADS 32
 
 struct SIFTOrientationParameters {
     float delta;
     float lambda;
     float orientationThreshold;
+    int32_t width;
+    int32_t height;
 };
 
 
 struct SIFTOrientationKeypoint {
     int32_t index;
-    int32_t absoluteX;
-    int32_t absoluteY;
+    float absoluteX;
+    float absoluteY;
     int32_t scale;
     float sigma;
 };

@@ -29,6 +29,8 @@
 
 #include "colmap/colmapkit/colmapkit.h"
 
+#include "colmap/colmapkit/named_values.h"
+#include "colmap/colmapkit/rough_pose_seed.h"
 #include "colmap/controllers/feature_extraction.h"
 #include "colmap/controllers/feature_matching.h"
 #include "colmap/controllers/image_reader.h"
@@ -37,6 +39,9 @@
 #include "colmap/exe/sfm.h"
 #include "colmap/feature/metal_matcher.h"
 #include "colmap/feature/sift.h"
+#include "colmap/geometry/pose_prior.h"
+#include "colmap/geometry/rigid3.h"
+#include "colmap/scene/database.h"
 #include "colmap/scene/reconstruction_manager.h"
 #include "colmap/sensor/models.h"
 #include "colmap/util/file.h"
@@ -48,6 +53,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -55,6 +61,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -88,15 +95,31 @@ static_assert(kLegacyConfigSize == 136,
               "Released sparse reconstruction config ABI size changed.");
 static_assert(kLegacyResultSize == 1088,
               "Released sparse reconstruction result ABI size changed.");
+// ABI version 2 ends where the fields of version 3 begin.
+constexpr size_t kV2ConfigSize =
+    offsetof(ColmapKitSparseReconstructionConfig, match_list_path);
+constexpr size_t kV2ResultSize =
+    offsetof(ColmapKitSparseReconstructionResult, verified_image_pairs);
+static_assert(kV2ConfigSize == 168,
+              "Released sparse reconstruction config ABI size changed.");
+static_assert(kV2ResultSize == 1376,
+              "Released sparse reconstruction result ABI size changed.");
 constexpr auto kProgressEmissionInterval = std::chrono::milliseconds(250);
 constexpr auto kThreadPollInterval = std::chrono::milliseconds(25);
+constexpr int kDefaultSnapshotFramesFreq = 10;
 
 std::string CStringOrEmpty(const char* value) {
   return value == nullptr ? std::string() : std::string(value);
 }
 
 std::filesystem::path PathFromCString(const char* value) {
-  return std::filesystem::path(CStringOrEmpty(value));
+  std::filesystem::path path(CStringOrEmpty(value));
+  // Foundation ends folder paths with a slash. create_directories() reports
+  // such a path as not created.
+  if (!path.has_filename() && path.has_relative_path()) {
+    path = path.parent_path();
+  }
+  return path;
 }
 
 bool ConfigHasField(const ColmapKitSparseReconstructionConfig& config,
@@ -156,6 +179,27 @@ bool RequireMetalSift(const ColmapKitSparseReconstructionConfig& config) {
 bool RequireMetalMatching(const ColmapKitSparseReconstructionConfig& config) {
   return COLMAPKIT_CONFIG_HAS_FIELD(config, require_metal_matching) &&
          config.require_metal_matching != 0;
+}
+
+// Null when the field is absent from the caller's struct or empty.
+const char* OptionalPath(const ColmapKitSparseReconstructionConfig& config,
+                         const size_t field_end,
+                         const char* value) {
+  return ConfigHasField(config, field_end) && value != nullptr &&
+                 value[0] != '\0'
+             ? value
+             : nullptr;
+}
+
+#define COLMAPKIT_OPTIONAL_PATH(config, field)                        \
+  OptionalPath(config,                                                \
+               offsetof(ColmapKitSparseReconstructionConfig, field) + \
+                   sizeof(config.field),                              \
+               config.field)
+
+bool SingleCameraPerFolder(const ColmapKitSparseReconstructionConfig& config) {
+  return COLMAPKIT_CONFIG_HAS_FIELD(config, single_camera_per_folder) &&
+         config.single_camera_per_folder != 0;
 }
 
 class ColmapKitCancelledError : public std::runtime_error {
@@ -237,6 +281,10 @@ struct OwnedSparseReconstructionConfig {
   std::string camera_model;
   std::string camera_params;
   std::string evidence_path;
+  std::string match_list_path;
+  std::string position_prior_path;
+  std::string initial_pose_path;
+  std::string snapshot_path;
 
   bool has_sparse_text_output_path = false;
   bool has_image_list_path = false;
@@ -263,6 +311,14 @@ struct OwnedSparseReconstructionConfig {
       owned.evidence_path = CStringOrEmpty(source.evidence_path);
       owned.has_evidence_path = source.evidence_path != nullptr;
     }
+    owned.match_list_path =
+        CStringOrEmpty(COLMAPKIT_OPTIONAL_PATH(source, match_list_path));
+    owned.position_prior_path =
+        CStringOrEmpty(COLMAPKIT_OPTIONAL_PATH(source, position_prior_path));
+    owned.initial_pose_path =
+        CStringOrEmpty(COLMAPKIT_OPTIONAL_PATH(source, initial_pose_path));
+    owned.snapshot_path =
+        CStringOrEmpty(COLMAPKIT_OPTIONAL_PATH(source, snapshot_path));
     owned.has_sparse_text_output_path =
         source.sparse_text_output_path != nullptr;
     owned.has_image_list_path = source.image_list_path != nullptr;
@@ -283,17 +339,22 @@ struct OwnedSparseReconstructionConfig {
     config.camera_model = has_camera_model ? camera_model.c_str() : nullptr;
     config.camera_params = has_camera_params ? camera_params.c_str() : nullptr;
     config.evidence_path = has_evidence_path ? evidence_path.c_str() : nullptr;
+    config.match_list_path = match_list_path.c_str();
+    config.position_prior_path = position_prior_path.c_str();
+    config.initial_pose_path = initial_pose_path.c_str();
+    config.snapshot_path = snapshot_path.c_str();
   }
 };
 
-ColmapKitSparseReconstructionConfig LegacyConfigCopy(
+// Copies only the bytes that the caller's struct contains.
+ColmapKitSparseReconstructionConfig CopyCallerConfig(
     const ColmapKitSparseReconstructionConfig& source) {
-  ColmapKitSparseReconstructionConfig legacy = {};
+  ColmapKitSparseReconstructionConfig copy = {};
   const size_t source_size =
       source.struct_size == 0 ? kLegacyConfigSize : source.struct_size;
-  std::memcpy(&legacy, &source, std::min(source_size, kLegacyConfigSize));
-  legacy.struct_size = kLegacyConfigSize;
-  return legacy;
+  std::memcpy(&copy, &source, std::min(source_size, sizeof(copy)));
+  copy.struct_size = source_size;
+  return copy;
 }
 
 void CopyMessage(const std::string& message,
@@ -322,26 +383,40 @@ void CopyResultToCaller(const ColmapKitSparseReconstructionResult& source,
   const size_t destination_size = destination->struct_size == 0
                                       ? kLegacyResultSize
                                       : destination->struct_size;
-  const size_t reported_size =
-      extended_semantics ? sizeof(source) : kLegacyResultSize;
+  const size_t reported_size = extended_semantics
+                                   ? std::min(destination_size, sizeof(source))
+                                   : kLegacyResultSize;
   const size_t copy_size = std::min(destination_size, reported_size);
   std::memcpy(destination, &source, copy_size);
   destination->struct_size = reported_size;
 }
 
-bool UsesExtendedSparseConfig(
+// The version whose fields the caller's config contains completely.
+uint32_t SparseConfigABIVersion(
     const ColmapKitSparseReconstructionConfig& config) {
-  return config.struct_size >= sizeof(config);
+  if (config.struct_size >= sizeof(config)) {
+    return 3;
+  }
+  return config.struct_size >= kV2ConfigSize ? 2 : 1;
 }
 
+bool UsesExtendedSparseConfig(
+    const ColmapKitSparseReconstructionConfig& config) {
+  return SparseConfigABIVersion(config) >= 2;
+}
+
+// Only the exact sizes of released versions are accepted. Anything between two
+// versions ends inside a field group.
 bool HasPartialSparseConfig(const ColmapKitSparseReconstructionConfig& config) {
   return config.struct_size > kLegacyConfigSize &&
-         config.struct_size < sizeof(config);
+         config.struct_size < sizeof(config) &&
+         config.struct_size != kV2ConfigSize;
 }
 
 bool HasPartialSparseResult(const ColmapKitSparseReconstructionResult& result) {
   return result.struct_size > kLegacyResultSize &&
-         result.struct_size < sizeof(result);
+         result.struct_size < sizeof(result) &&
+         result.struct_size != kV2ResultSize;
 }
 
 uint64_t CurrentResidentMemoryBytes() {
@@ -454,6 +529,20 @@ const char* BackendName(const ColmapKitComputeBackend backend) {
   }
 }
 
+const char* MatcherName(const ColmapKitMatcherKind matcher) {
+  switch (matcher) {
+    case COLMAPKIT_MATCHER_EXHAUSTIVE:
+      return "exhaustive";
+    case COLMAPKIT_MATCHER_SPATIAL:
+      return "spatial";
+    case COLMAPKIT_MATCHER_IMPORTED_PAIRS:
+      return "imported-pairs";
+    case COLMAPKIT_MATCHER_SEQUENTIAL:
+    default:
+      return "sequential";
+  }
+}
+
 std::string RuntimeSourceRevision() {
 #if defined(COLMAPKIT_SOURCE_REVISION)
   if (std::strlen(COLMAPKIT_SOURCE_REVISION) > 0) {
@@ -508,7 +597,10 @@ void WriteRuntimeEvidence(const ColmapKitSparseReconstructionConfig& config,
          << ", \"requireMetalSiftNoFallback\": "
          << (RequireMetalSift(config) ? "true" : "false")
          << ", \"requireMetalMatchingNoFallback\": "
-         << (RequireMetalMatching(config) ? "true" : "false") << "},\n"
+         << (RequireMetalMatching(config) ? "true" : "false")
+         << ", \"matcher\": \"" << MatcherName(config.matcher)
+         << "\", \"singleCameraPerFolder\": "
+         << (SingleCameraPerFolder(config) ? "true" : "false") << "},\n"
          << "  \"effective\": {"
          << "\"featureExtractionNumThreads\": "
          << result.effective_extraction_num_threads << ", "
@@ -564,6 +656,9 @@ void WriteRuntimeEvidence(const ColmapKitSparseReconstructionConfig& config,
          << ", \"registeredImages\": " << result.registered_images
          << ", \"sparsePoints\": " << result.sparse_points
          << ", \"observations\": " << result.observations
+         << ", \"verifiedImagePairs\": " << result.verified_image_pairs
+         << ", \"importedPositionPriors\": " << result.imported_position_priors
+         << ", \"seededImages\": " << result.seeded_images
          << ", \"meanReprojectionError\": " << result.mean_reprojection_error
          << "},\n"
          << "  \"strict\": {\"noFallbackSatisfied\": "
@@ -749,6 +844,31 @@ void ValidateConfig(const ColmapKitSparseReconstructionConfig& config) {
       !ExistsFile(PathFromCString(config.image_list_path))) {
     throw std::invalid_argument("image_list_path must be an existing file.");
   }
+  if (config.matcher == COLMAPKIT_MATCHER_IMPORTED_PAIRS &&
+      COLMAPKIT_OPTIONAL_PATH(config, match_list_path) == nullptr) {
+    throw std::invalid_argument(
+        "match_list_path is required to match imported pairs.");
+  }
+  const std::pair<const char*, const char*> optional_files[] = {
+      {"match_list_path", COLMAPKIT_OPTIONAL_PATH(config, match_list_path)},
+      {"position_prior_path",
+       COLMAPKIT_OPTIONAL_PATH(config, position_prior_path)},
+      {"initial_pose_path", COLMAPKIT_OPTIONAL_PATH(config, initial_pose_path)},
+  };
+  for (const auto& [name, path] : optional_files) {
+    if (path != nullptr && !ExistsFile(std::filesystem::path(path))) {
+      throw std::invalid_argument(std::string(name) +
+                                  " must be an existing file.");
+    }
+  }
+  if (COLMAPKIT_CONFIG_HAS_FIELD(config, snapshot_frames_freq) &&
+      config.snapshot_frames_freq < 0) {
+    throw std::invalid_argument("snapshot_frames_freq cannot be negative.");
+  }
+  if (config.single_camera != 0 && SingleCameraPerFolder(config)) {
+    throw std::invalid_argument(
+        "single_camera and single_camera_per_folder cannot be combined.");
+  }
   if (ExtractionThreadRequest(config) < -1 ||
       MatchingThreadRequest(config) < -1 || MapperThreadRequest(config) < -1) {
     throw std::invalid_argument(
@@ -765,7 +885,13 @@ colmap::ImageReaderOptions MakeReaderOptions(
                                     ? "SIMPLE_RADIAL"
                                     : CStringOrEmpty(config.camera_model);
   reader_options.camera_params = CStringOrEmpty(config.camera_params);
-  reader_options.single_camera = config.single_camera != 0;
+  if (config.single_camera != 0) {
+    reader_options.camera_mode = colmap::CameraMode::SINGLE;
+  } else if (SingleCameraPerFolder(config)) {
+    reader_options.camera_mode = colmap::CameraMode::PER_FOLDER;
+  } else {
+    reader_options.camera_mode = colmap::CameraMode::AUTO;
+  }
   reader_options.as_rgb = extraction_options.RequiresRGB();
 
   if (config.image_list_path != nullptr &&
@@ -902,6 +1028,17 @@ colmap::SequentialPairingOptions MakeSequentialPairingOptions(
   return options;
 }
 
+colmap::ImportedPairingOptions MakeImportedPairingOptions(
+    const ColmapKitSparseReconstructionConfig& config) {
+  colmap::ImportedPairingOptions options;
+  options.match_list_path =
+      PathFromCString(COLMAPKIT_OPTIONAL_PATH(config, match_list_path));
+  if (!options.Check()) {
+    throw std::invalid_argument("Invalid imported pair options.");
+  }
+  return options;
+}
+
 size_t CountGeneratedPairs(colmap::PairGenerator& pair_generator) {
   size_t total = 0;
   while (!pair_generator.HasFinished()) {
@@ -918,8 +1055,16 @@ size_t CountMatchingPairs(const ColmapKitSparseReconstructionConfig& config) {
       const size_t num_images = database->NumImages();
       return num_images < 2 ? 0 : num_images * (num_images - 1) / 2;
     }
-    case COLMAPKIT_MATCHER_SPATIAL:
-      return 0;
+    case COLMAPKIT_MATCHER_SPATIAL: {
+      colmap::SpatialPairGenerator pair_generator(
+          MakeSpatialPairingOptions(config), database);
+      return CountGeneratedPairs(pair_generator);
+    }
+    case COLMAPKIT_MATCHER_IMPORTED_PAIRS: {
+      colmap::ImportedPairGenerator pair_generator(
+          MakeImportedPairingOptions(config), database);
+      return CountGeneratedPairs(pair_generator);
+    }
     case COLMAPKIT_MATCHER_SEQUENTIAL:
     default: {
       colmap::SequentialPairGenerator pair_generator(
@@ -953,6 +1098,14 @@ std::unique_ptr<colmap::Thread> MakeMatcher(
           database_path,
           std::move(progress_callback));
     }
+    case COLMAPKIT_MATCHER_IMPORTED_PAIRS: {
+      return colmap::CreateImagePairsFeatureMatcher(
+          MakeImportedPairingOptions(config),
+          matching_options,
+          geometry_options,
+          database_path,
+          std::move(progress_callback));
+    }
     case COLMAPKIT_MATCHER_SEQUENTIAL:
     default: {
       return colmap::CreateSequentialFeatureMatcher(
@@ -963,6 +1116,94 @@ std::unique_ptr<colmap::Thread> MakeMatcher(
           std::move(progress_callback));
     }
   }
+}
+
+// Fails with a message about the input instead of leaving the mapper to report
+// that it found no images with matches.
+void ThrowIfNoPairs(const ColmapKitSparseReconstructionConfig& config,
+                    const size_t num_pairs) {
+  if (num_pairs > 0) {
+    return;
+  }
+  if (config.matcher == COLMAPKIT_MATCHER_SPATIAL) {
+    throw std::invalid_argument(
+        "Spatial matching found no image pairs. At least two images need "
+        "positions within 100 meters of each other.");
+  }
+  if (config.matcher == COLMAPKIT_MATCHER_IMPORTED_PAIRS) {
+    throw std::invalid_argument(
+        "None of the pairs in match_list_path name two images of this "
+        "reconstruction.");
+  }
+}
+
+// Stores the listed WGS84 positions and returns how many images received one.
+size_t ImportPositionPriors(const std::filesystem::path& database_path,
+                            const std::filesystem::path& position_prior_path) {
+  const auto positions = colmap::internal::ReadNamedValues(
+      position_prior_path, /*num_values=*/3, "position prior");
+  for (const auto& [name, values] : positions) {
+    if (std::abs(values[0]) > 90 || std::abs(values[1]) > 180) {
+      throw std::invalid_argument("The position prior of \"" + name +
+                                  "\" is not a latitude and longitude.");
+    }
+  }
+
+  const auto database = colmap::Database::Open(database_path);
+  colmap::DatabaseTransaction transaction(database.get());
+  std::map<colmap::data_t, colmap::PosePrior> priors;
+  for (colmap::PosePrior& prior : database->ReadAllPosePriors()) {
+    priors.emplace(prior.corr_data_id, std::move(prior));
+  }
+  size_t num_imported = 0;
+  for (const colmap::Image& image : database->ReadAllImages()) {
+    const auto position = positions.find(image.Name());
+    if (position == positions.end()) {
+      continue;
+    }
+    colmap::PosePrior prior;
+    const auto existing = priors.find(image.DataId());
+    if (existing != priors.end()) {
+      // Keeps the gravity direction from the EXIF orientation.
+      prior = existing->second;
+    }
+    prior.corr_data_id = image.DataId();
+    prior.position = Eigen::Vector3d(position->second.data());
+    prior.position_covariance.setConstant(colmap::PosePrior::kNaN);
+    prior.coordinate_system = colmap::PosePrior::CoordinateSystem::WGS84;
+    if (existing != priors.end()) {
+      database->UpdatePosePrior(prior);
+    } else {
+      database->WritePosePrior(prior);
+    }
+    ++num_imported;
+  }
+  if (num_imported == 0) {
+    throw std::invalid_argument(
+        "position_prior_path does not name any image of this reconstruction.");
+  }
+  return num_imported;
+}
+
+std::map<std::string, colmap::Rigid3d> ReadInitialPoses(
+    const std::filesystem::path& initial_pose_path) {
+  std::map<std::string, colmap::Rigid3d> cam_from_world_by_name;
+  for (const auto& [name, values] : colmap::internal::ReadNamedValues(
+           initial_pose_path, /*num_values=*/7, "initial pose")) {
+    const Eigen::Quaterniond rotation(
+        values[0], values[1], values[2], values[3]);
+    // Rounded text is fine, but a clearly different norm means that the columns
+    // hold something else.
+    if (std::abs(rotation.norm() - 1.0) > 0.01) {
+      throw std::invalid_argument("The initial pose of \"" + name +
+                                  "\" does not start with a unit quaternion.");
+    }
+    cam_from_world_by_name.emplace(
+        name,
+        colmap::Rigid3d(rotation.normalized(),
+                        Eigen::Vector3d(values[4], values[5], values[6])));
+  }
+  return cam_from_world_by_name;
 }
 
 std::shared_ptr<colmap::IncrementalPipelineOptions> MakeMapperOptions(
@@ -983,6 +1224,13 @@ std::shared_ptr<colmap::IncrementalPipelineOptions> MakeMapperOptions(
       !CStringOrEmpty(config.image_list_path).empty()) {
     options->image_names =
         colmap::ReadTextFileLines(PathFromCString(config.image_list_path));
+  }
+  if (const char* path = COLMAPKIT_OPTIONAL_PATH(config, snapshot_path)) {
+    options->snapshot_path = PathFromCString(path);
+    options->snapshot_frames_freq = config.snapshot_frames_freq == 0
+                                        ? kDefaultSnapshotFramesFreq
+                                        : config.snapshot_frames_freq;
+    CreateDirIfNotExists(options->snapshot_path, /*recursive=*/true);
   }
   if (!options->Check()) {
     throw std::invalid_argument("Invalid mapper options.");
@@ -1088,7 +1336,7 @@ std::string SummaryMessage(const ColmapKitSparseReconstructionResult& result) {
 
 void PopulateRuntimeRequest(const ColmapKitSparseReconstructionConfig& config,
                             ColmapKitSparseReconstructionResult* result) {
-  result->sparse_reconstruction_abi_version = 2;
+  result->sparse_reconstruction_abi_version = SparseConfigABIVersion(config);
   result->requested_extraction_num_threads = ExtractionThreadRequest(config);
   result->requested_matching_num_threads = MatchingThreadRequest(config);
   result->requested_mapper_num_threads = MapperThreadRequest(config);
@@ -1160,6 +1408,54 @@ void PopulateMetalRuntimeResult(
   result->metal_device_name[COLMAPKIT_METAL_DEVICE_NAME_CAPACITY - 1] = '\0';
 }
 
+// Refines the supplied poses and lets the incremental pipeline continue from
+// them. Returns the number of supplied poses that the start model kept.
+size_t ReconstructFromInitialPoses(
+    const std::filesystem::path& database_path,
+    const std::map<std::string, colmap::Rigid3d>& initial_poses,
+    const std::shared_ptr<colmap::IncrementalPipelineOptions>& mapper_options,
+    const std::shared_ptr<colmap::ReconstructionManager>&
+        reconstruction_manager,
+    const std::function<void()>& image_callback,
+    ColmapKitCancellationContext* cancellation,
+    const std::function<bool()>& check_if_stopped) {
+  // The pipeline colors only the points of images that it registers itself.
+  mapper_options->extract_colors = false;
+  colmap::IncrementalPipeline pipeline(mapper_options,
+                                       colmap::Database::Open(database_path),
+                                       reconstruction_manager);
+  if (check_if_stopped) {
+    pipeline.SetCheckIfStoppedFunc(check_if_stopped);
+  }
+
+  const auto seed = colmap::internal::SeedReconstructionFromRoughPoses(
+      pipeline.DatabaseCache(),
+      initial_poses,
+      *mapper_options,
+      colmap::internal::RoughPoseSeedOptions(),
+      check_if_stopped);
+  ThrowIfCancelled(cancellation);
+  const size_t num_seeded_images = seed->NumRegImages();
+  reconstruction_manager->Get(reconstruction_manager->Add()) = seed;
+  image_callback();
+
+  pipeline.AddCallback(colmap::IncrementalPipeline::NEXT_IMAGE_REG_CALLBACK,
+                       image_callback);
+  pipeline.Run();
+  ThrowIfCancelled(cancellation);
+
+  if (reconstruction_manager->Size() > 0) {
+    // Only the first model contains the supplied cameras.
+    colmap::internal::AlignReconstructionToRoughPoses(
+        initial_poses, *reconstruction_manager->Get(0));
+  }
+  for (size_t i = 0; i < reconstruction_manager->Size(); ++i) {
+    reconstruction_manager->Get(i)->ExtractColorsForAllImages(
+        mapper_options->image_path, mapper_options->num_threads);
+  }
+  return num_seeded_images;
+}
+
 ColmapKitStatus RunSparseReconstructionImpl(
     const ColmapKitSparseReconstructionConfig& config,
     ColmapKitSparseReconstructionResult* result,
@@ -1189,6 +1485,15 @@ ColmapKitStatus RunSparseReconstructionImpl(
 
   auto extraction_options = MakeExtractionOptions(config, metal_telemetry);
   auto reader_options = MakeReaderOptions(config, extraction_options);
+  // Reject an unreadable pose file before doing any expensive work.
+  std::map<std::string, colmap::Rigid3d> initial_poses;
+  if (const char* path = COLMAPKIT_OPTIONAL_PATH(config, initial_pose_path)) {
+    initial_poses = ReadInitialPoses(PathFromCString(path));
+    if (initial_poses.size() < 3) {
+      throw std::invalid_argument(
+          "initial_pose_path must list at least three images.");
+    }
+  }
   // Resolve strict accelerator requirements before doing any expensive work.
   // This makes an unavailable no-fallback request fail at the capability gate
   // instead of after feature extraction has already completed.
@@ -1228,8 +1533,16 @@ ColmapKitStatus RunSparseReconstructionImpl(
     }
   }
 
+  if (const char* path = COLMAPKIT_OPTIONAL_PATH(config, position_prior_path)) {
+    result->imported_position_priors =
+        ImportPositionPriors(database_path, PathFromCString(path));
+  }
+  ThrowIfCancelled(cancellation);
+
   StageProgressState matching_progress;
-  matching_progress.Set(/*current=*/0, CountMatchingPairs(config));
+  const size_t num_matching_pairs = CountMatchingPairs(config);
+  ThrowIfNoPairs(config, num_matching_pairs);
+  matching_progress.Set(/*current=*/0, num_matching_pairs);
   auto matcher = MakeMatcher(config, matching_options, [&](size_t num_pairs) {
     matching_progress.Advance(num_pairs);
   });
@@ -1257,6 +1570,9 @@ ColmapKitStatus RunSparseReconstructionImpl(
               : snapshot.last_failure);
     }
   }
+
+  result->verified_image_pairs =
+      colmap::Database::Open(database_path)->NumVerifiedImagePairs();
 
   auto mapper_options = MakeMapperOptions(config);
   auto reconstruction_manager =
@@ -1295,15 +1611,27 @@ ColmapKitStatus RunSparseReconstructionImpl(
   bool mapper_ok = false;
   {
     ScopedSeconds mapping_timer(&result->mapping_bundle_adjustment_seconds);
-    mapper_ok =
-        colmap::RunIncrementalMapperImpl(database_path,
-                                         PathFromCString(config.image_path),
-                                         output_path,
-                                         mapper_options,
-                                         reconstruction_manager,
-                                         mapping_callback,
-                                         mapping_callback,
-                                         check_if_stopped);
+    if (!initial_poses.empty()) {
+      result->seeded_images =
+          ReconstructFromInitialPoses(database_path,
+                                      initial_poses,
+                                      mapper_options,
+                                      reconstruction_manager,
+                                      mapping_callback,
+                                      cancellation,
+                                      check_if_stopped);
+      mapper_ok = reconstruction_manager->Size() > 0;
+    } else {
+      mapper_ok =
+          colmap::RunIncrementalMapperImpl(database_path,
+                                           PathFromCString(config.image_path),
+                                           output_path,
+                                           mapper_options,
+                                           reconstruction_manager,
+                                           mapping_callback,
+                                           mapping_callback,
+                                           check_if_stopped);
+    }
   }
   ThrowIfCancelled(cancellation);
   if (!mapper_ok) {
@@ -1506,7 +1834,7 @@ ColmapKitStatus ColmapKitRunSparseReconstruction(
   }
 
   const bool extended_semantics = UsesExtendedSparseConfig(*config);
-  if (extended_semantics && result->struct_size < sizeof(*result)) {
+  if (extended_semantics && result->struct_size < kV2ResultSize) {
     SetFailure(COLMAPKIT_STATUS_INVALID_ARGUMENT,
                "Extended sparse reconstruction requires the complete result "
                "structure.",
@@ -1516,7 +1844,7 @@ ColmapKitStatus ColmapKitRunSparseReconstruction(
   }
 
   const ColmapKitSparseReconstructionConfig run_config =
-      extended_semantics ? *config : LegacyConfigCopy(*config);
+      CopyCallerConfig(*config);
   const ColmapKitStatus status = RunSparseReconstructionWithResult(
       run_config, &internal_result, nullptr, extended_semantics);
   CopyResultToCaller(internal_result, result, extended_semantics);
@@ -1583,7 +1911,7 @@ ColmapKitStatus ColmapKitWaitSparseReconstruction(
 
   job->Wait();
   if (HasPartialSparseResult(*result) ||
-      (job->extended_semantics && result->struct_size < sizeof(*result))) {
+      (job->extended_semantics && result->struct_size < kV2ResultSize)) {
     ColmapKitSparseReconstructionResult internal_result = {};
     ResetResult(&internal_result);
     SetFailure(COLMAPKIT_STATUS_INVALID_ARGUMENT,

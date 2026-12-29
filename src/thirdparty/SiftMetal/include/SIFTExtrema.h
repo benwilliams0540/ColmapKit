@@ -10,19 +10,16 @@
 #ifndef SIFTExtrema_h
 #define SIFTExtrema_h
 
+// This should match SIFTInterpolateInputKeypoint
 struct SIFTExtremaResult {
-    int32_t x;
-    int32_t y;
-    int32_t scale;
-    uint32_t linearIndex;
+  int32_t x;
+  int32_t y;
+  int32_t scale;
 };
 
 struct SIFTExtremaParameters {
-    uint32_t outputCapacity;
-    uint32_t gridWidth;
-    uint32_t gridHeight;
-    uint32_t linearStart;
-    uint32_t linearEnd;
+  uint32_t capacity;
+  float peakThreshold;
 };
 
 #endif /* SIFTExtrema_h */

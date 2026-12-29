@@ -7,10 +7,21 @@ import math
 import struct
 from pathlib import Path
 
-
 EXPECTED_PROPERTIES = [
-    "x", "y", "z", "scale_0", "scale_1", "scale_2", "opacity",
-    "rot_0", "rot_1", "rot_2", "rot_3", "f_dc_0", "f_dc_1", "f_dc_2",
+    "x",
+    "y",
+    "z",
+    "scale_0",
+    "scale_1",
+    "scale_2",
+    "opacity",
+    "rot_0",
+    "rot_1",
+    "rot_2",
+    "rot_3",
+    "f_dc_0",
+    "f_dc_1",
+    "f_dc_2",
 ]
 SH_C0 = 0.28209479177387814
 
@@ -36,11 +47,17 @@ def parse_ply(path: Path) -> tuple[list[str], list[tuple[float, ...]]]:
                 break
         if header_lines[:2] != ["ply", "format binary_little_endian 1.0"]:
             raise ValueError("PLY is not binary little endian 1.0")
-        vertex_lines = [line for line in header_lines if line.startswith("element vertex ")]
+        vertex_lines = [
+            line for line in header_lines if line.startswith("element vertex ")
+        ]
         if len(vertex_lines) != 1:
             raise ValueError("PLY must declare exactly one vertex element")
         count = int(vertex_lines[0].split()[2])
-        properties = [line.split()[2] for line in header_lines if line.startswith("property ")]
+        properties = [
+            line.split()[2]
+            for line in header_lines
+            if line.startswith("property ")
+        ]
         if properties != EXPECTED_PROPERTIES:
             raise ValueError(f"Unexpected PLY properties: {properties}")
         if not any(line == "comment sh_degree 0" for line in header_lines):
@@ -49,7 +66,9 @@ def parse_ply(path: Path) -> tuple[list[str], list[tuple[float, ...]]]:
     record = struct.Struct("<14f")
     if len(payload) != count * record.size:
         raise ValueError("PLY payload size does not match vertex count")
-    return header_lines, [record.unpack_from(payload, i * record.size) for i in range(count)]
+    return header_lines, [
+        record.unpack_from(payload, i * record.size) for i in range(count)
+    ]
 
 
 def main() -> None:
@@ -96,7 +115,9 @@ def main() -> None:
         tangent0, tangent1, normal = map(math.exp, vertex[3:6])
         if not tangent0 > normal or not tangent1 > normal:
             raise ValueError("PLY Gaussian is not surface-tangent anisotropic")
-        quaternion_norm = math.sqrt(sum(value * value for value in vertex[7:11]))
+        quaternion_norm = math.sqrt(
+            sum(value * value for value in vertex[7:11])
+        )
         if abs(quaternion_norm - 1.0) > 1e-4:
             raise ValueError("PLY contains a non-unit wxyz quaternion")
         alpha = 1.0 / (1.0 + math.exp(-vertex[6]))
@@ -106,15 +127,20 @@ def main() -> None:
         if not all(-1e-4 <= value <= 1.0001 for value in rgb):
             raise ValueError("PLY DC coefficient decodes outside RGB range")
 
-    print(json.dumps({
-        "status": "ok",
-        "registered_images": tracked["registered_images"],
-        "sparse_points": prior["sparse_input_points"],
-        "output_gaussians": len(vertices),
-        "densification_ratio": prior["densification_ratio"],
-        "pose_sha256": pose_digest,
-        "ply_sha256": ply_digest,
-    }, sort_keys=True))
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "registered_images": tracked["registered_images"],
+                "sparse_points": prior["sparse_input_points"],
+                "output_gaussians": len(vertices),
+                "densification_ratio": prior["densification_ratio"],
+                "pose_sha256": pose_digest,
+                "ply_sha256": ply_digest,
+            },
+            sort_keys=True,
+        )
+    )
 
 
 if __name__ == "__main__":

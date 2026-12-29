@@ -25,7 +25,13 @@ void PrintUsage(const char* argv0) {
       << " [--image_list_path LIST]"
       << " [--camera_model SIMPLE_RADIAL]"
       << " [--max_image_size N]"
-      << " [--matcher sequential|exhaustive|spatial]"
+      << " [--matcher sequential|exhaustive|spatial|imported]"
+      << " [--match_list_path PAIRS]"
+      << " [--single_camera 0|1]"
+      << " [--single_camera_per_folder 0|1]"
+      << " [--position_prior_path POSITIONS]"
+      << " [--initial_pose_path POSES]"
+      << " [--snapshot_path DIR] [--snapshot_frames_freq N]"
       << " [--sequential_overlap N]"
       << " [--num_threads N]"
       << " [--extraction_num_threads N]"
@@ -88,6 +94,9 @@ ColmapKitMatcherKind MatcherKind(const std::string& matcher) {
   }
   if (matcher == "spatial") {
     return COLMAPKIT_MATCHER_SPATIAL;
+  }
+  if (matcher == "imported") {
+    return COLMAPKIT_MATCHER_IMPORTED_PAIRS;
   }
   throw std::invalid_argument("Unsupported matcher: " + matcher);
 }
@@ -154,7 +163,10 @@ int main(int argc, char** argv) {
     config.image_list_path = OptionalCString(args, "image_list_path");
     config.camera_model = OptionalCString(args, "camera_model");
     config.camera_params = OptionalCString(args, "camera_params");
-    config.single_camera = OptionalInt(args, "single_camera", 1);
+    config.single_camera_per_folder =
+        OptionalInt(args, "single_camera_per_folder", 0);
+    config.single_camera = OptionalInt(
+        args, "single_camera", config.single_camera_per_folder == 0 ? 1 : 0);
     config.max_image_size = OptionalInt(args, "max_image_size", -1);
     config.num_threads = OptionalInt(args, "num_threads", -1);
     config.use_gpu = OptionalInt(args, "use_gpu", 0);
@@ -180,6 +192,11 @@ int main(int argc, char** argv) {
     config.require_metal_matching =
         OptionalInt(args, "require_metal_matching", 0);
     config.evidence_path = OptionalCString(args, "evidence_path");
+    config.match_list_path = OptionalCString(args, "match_list_path");
+    config.position_prior_path = OptionalCString(args, "position_prior_path");
+    config.initial_pose_path = OptionalCString(args, "initial_pose_path");
+    config.snapshot_path = OptionalCString(args, "snapshot_path");
+    config.snapshot_frames_freq = OptionalInt(args, "snapshot_frames_freq", 0);
     ProgressState progress_state;
     config.progress_callback = ProgressCallback;
     config.progress_user_data = &progress_state;
@@ -214,23 +231,24 @@ int main(int argc, char** argv) {
 
     std::cout << result.message << '\n';
     if (result.sparse_reconstruction_abi_version >= 2) {
-      std::cout << "[ColmapKit evidence]"
-                << " abi=" << result.sparse_reconstruction_abi_version
-                << " extraction_threads="
-                << result.effective_extraction_num_threads
-                << " matching_threads=" << result.effective_matching_num_threads
-                << " geometric_verification_threads="
-                << result.effective_geometric_verification_num_threads
-                << " mapper_threads=" << result.effective_mapper_num_threads
-                << " metal_sift_operations=" << result.metal_sift_operations
-                << " metal_matching_operations="
-                << result.metal_matching_operations
-                << " metal_sift_fallbacks=" << result.metal_sift_fallbacks
-                << " metal_matching_fallbacks="
-                << result.metal_matching_fallbacks
-                << " total_seconds=" << result.total_seconds
-                << " peak_resident_bytes=" << result.peak_resident_memory_bytes
-                << '\n';
+      std::cout
+          << "[ColmapKit evidence]"
+          << " abi=" << result.sparse_reconstruction_abi_version
+          << " extraction_threads=" << result.effective_extraction_num_threads
+          << " matching_threads=" << result.effective_matching_num_threads
+          << " geometric_verification_threads="
+          << result.effective_geometric_verification_num_threads
+          << " mapper_threads=" << result.effective_mapper_num_threads
+          << " metal_sift_operations=" << result.metal_sift_operations
+          << " metal_matching_operations=" << result.metal_matching_operations
+          << " metal_sift_fallbacks=" << result.metal_sift_fallbacks
+          << " metal_matching_fallbacks=" << result.metal_matching_fallbacks
+          << " verified_image_pairs=" << result.verified_image_pairs
+          << " imported_position_priors=" << result.imported_position_priors
+          << " seeded_images=" << result.seeded_images
+          << " total_seconds=" << result.total_seconds
+          << " peak_resident_bytes=" << result.peak_resident_memory_bytes
+          << '\n';
     }
     return EXIT_SUCCESS;
   } catch (const std::exception& error) {

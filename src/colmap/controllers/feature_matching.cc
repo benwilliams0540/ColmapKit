@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/controllers/feature_matching.h"
 
@@ -399,9 +372,14 @@ std::unique_ptr<Thread> CreateImagePairsFeatureMatcher(
     const ImportedPairingOptions& pairing_options,
     const FeatureMatchingOptions& matching_options,
     const TwoViewGeometryOptions& geometry_options,
-    const std::filesystem::path& database_path) {
+    const std::filesystem::path& database_path,
+    FeatureMatchingProgressCallback progress_callback) {
   return FeatureMatcherThread::Create<ImportedPairGenerator>(
-      pairing_options, matching_options, geometry_options, database_path);
+      pairing_options,
+      matching_options,
+      geometry_options,
+      database_path,
+      std::move(progress_callback));
 }
 
 namespace {
@@ -413,7 +391,6 @@ class FeaturePairsFeatureMatcher : public Thread {
                              const TwoViewGeometryOptions& geometry_options,
                              const std::filesystem::path& database_path)
       : options_(pairing_options),
-        matching_options_(matching_options),
         geometry_options_(geometry_options),
         database_(Database::Open(database_path)),
         cache_(std::make_shared<FeatureMatcherCache>(/*cache_size=*/100,
@@ -438,6 +415,7 @@ class FeaturePairsFeatureMatcher : public Thread {
 
     std::ifstream file(options_.match_list_path);
     THROW_CHECK_FILE_OPEN(file, options_.match_list_path);
+    SetFullPrecTextStream(file);
 
     std::string line;
     while (std::getline(file, line)) {
@@ -452,6 +430,7 @@ class FeaturePairsFeatureMatcher : public Thread {
       }
 
       std::istringstream line_stream(line);
+      SetFullPrecTextStream(line_stream);
 
       std::string image_name1, image_name2;
       try {
@@ -494,6 +473,7 @@ class FeaturePairsFeatureMatcher : public Thread {
         }
 
         std::istringstream line_stream(line);
+        SetFullPrecTextStream(line_stream);
 
         FeatureMatch match;
         try {
@@ -531,7 +511,7 @@ class FeaturePairsFeatureMatcher : public Thread {
                                     geometry_options_);
 
       } else {
-        if (camera1.has_prior_focal_length && camera2.has_prior_focal_length) {
+        if (camera1.HasPriorFocalLength() && camera2.HasPriorFocalLength()) {
           two_view_geometry.config = TwoViewGeometry::CALIBRATED;
         } else {
           two_view_geometry.config = TwoViewGeometry::UNCALIBRATED;
@@ -547,7 +527,6 @@ class FeaturePairsFeatureMatcher : public Thread {
   }
 
   const FeaturePairsMatchingOptions options_;
-  const FeatureMatchingOptions matching_options_;
   const TwoViewGeometryOptions geometry_options_;
   const std::shared_ptr<Database> database_;
   const std::shared_ptr<FeatureMatcherCache> cache_;

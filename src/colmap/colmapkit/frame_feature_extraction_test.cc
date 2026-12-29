@@ -295,7 +295,8 @@ TEST(FrameFeatureExtractionV1,
   config.max_num_features = 64;
 
   Bitmap raw_bitmap;
-  ASSERT_TRUE(raw_bitmap.Read(fixture.directory / "frame.jpg", /*as_rgb=*/false));
+  ASSERT_TRUE(
+      raw_bitmap.Read(fixture.directory / "frame.jpg", /*as_rgb=*/false));
   raw_bitmap.Thumbnail(config.max_image_size);
   FeatureExtractionOptions raw_options(FeatureExtractorType::SIFT);
   raw_options.use_gpu = false;
@@ -313,8 +314,8 @@ TEST(FrameFeatureExtractionV1,
   ASSERT_NE(raw_extractor, nullptr);
   FeatureKeypoints raw_keypoints;
   FeatureDescriptors raw_descriptors;
-  ASSERT_TRUE(raw_extractor->Extract(
-      raw_bitmap, &raw_keypoints, &raw_descriptors));
+  ASSERT_TRUE(
+      raw_extractor->Extract(raw_bitmap, &raw_keypoints, &raw_descriptors));
   ASSERT_GT(raw_keypoints.size(), config.max_num_features);
   ASSERT_EQ(raw_descriptors.data.rows(), raw_keypoints.size());
 

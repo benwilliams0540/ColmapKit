@@ -1,31 +1,4 @@
-# Copyright (c), ETH Zurich and UNC Chapel Hill.
-# All rights reserved.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions are met:
-#
-#     * Redistributions of source code must retain the above copyright
-#       notice, this list of conditions and the following disclaimer.
-#
-#     * Redistributions in binary form must reproduce the above copyright
-#       notice, this list of conditions and the following disclaimer in the
-#       documentation and/or other materials provided with the distribution.
-#
-#     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-#       its contributors may be used to endorse or promote products derived
-#       from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-# ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-# LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+# SPDX-License-Identifier: BSD-3-Clause
 
 """Run the reconstruction benchmark and report pose accuracy metrics.
 
@@ -51,8 +24,14 @@ Example:
   # One binary across 5 seeds (run-to-run variance):
   python evaluate.py --colmap_path /path/colmap --num_seeds 5 \\
     --threads_per_scene 1 --overwrite_two_view_geometries \\
-    --data_path data --datasets eth3d --categories dslr --scenes meadow \\
+    --data_path data --datasets eth3d-undistorted --categories dslr \\
+    --scenes meadow \\
     --run_path runs --run_name variance-meadow
+
+  # Distorted ETH3D DSLR JPEGs:
+  python evaluate.py --colmap_path /path/colmap \\
+    --datasets eth3d-distorted --categories dslr \\
+    --run_name eth3d-distorted
 """
 
 import argparse
@@ -60,8 +39,19 @@ import json
 import pickle
 
 from evaluation.blended_mvs import DatasetBlendedMVS
-from evaluation.eth3d import DatasetETH3D
+from evaluation.eth3d import (
+    DatasetETH3DDistorted,
+    DatasetETH3DUndistorted,
+    DatasetETH3DUndistortedLegacy,
+)
 from evaluation.imc import DatasetIMC2023, DatasetIMC2024, DatasetIMC2025
+from evaluation.smerf import (
+    DatasetSMERFHigh,
+    DatasetSMERFLow,
+    DatasetSMERFMedium,
+    DatasetSMERFMinimal,
+)
+from evaluation.smerf import load_manifest as load_smerf_manifest
 from evaluation.tartanair import (
     DatasetTartanAirPerspective,
     DatasetTartanAirSpherical,
@@ -79,27 +69,33 @@ from evaluation.utils import (
 import pycolmap
 
 
-def run_once(args: argparse.Namespace) -> MetricsByDatasetByCatByScene | None:
-    """Evaluates all datasets once and writes args.report_name.
-
-    Returns None if a dataset is unknown or no scenes matched.
-    """
-    datasets: dict[str, type[Dataset]] = {
-        "eth3d": DatasetETH3D,
+def _dataset_classes() -> dict[str, type[Dataset]]:
+    return {
+        "eth3d-undistorted": DatasetETH3DUndistorted,
+        "eth3d-undistorted-legacy": DatasetETH3DUndistortedLegacy,
+        "eth3d-distorted": DatasetETH3DDistorted,
         "blended-mvs": DatasetBlendedMVS,
         "imc2023": DatasetIMC2023,
         "imc2024": DatasetIMC2024,
         "imc2025": DatasetIMC2025,
+        "smerf-high": DatasetSMERFHigh,
+        "smerf-medium": DatasetSMERFMedium,
+        "smerf-low": DatasetSMERFLow,
+        "smerf-minimal": DatasetSMERFMinimal,
         "tartanair-v2-perspective": DatasetTartanAirPerspective,
         "tartanair-v2-spherical": DatasetTartanAirSpherical,
     }
 
+
+def run_once(args: argparse.Namespace) -> MetricsByDatasetByCatByScene | None:
+    """Evaluates all datasets once and writes args.report_name.
+
+    Returns None if no scenes matched.
+    """
+    datasets = _dataset_classes()
+
     metrics: MetricsByDatasetByCatByScene = {}
     for dataset_name in args.datasets:
-        if dataset_name not in datasets:
-            pycolmap.logging.error(f"Unknown dataset: {dataset_name}")
-            return None
-
         pycolmap.logging.info(f"Evaluating dataset: {dataset_name}")
 
         dataset = datasets[dataset_name](
@@ -142,7 +138,12 @@ def run_once(args: argparse.Namespace) -> MetricsByDatasetByCatByScene | None:
         "feature": args.feature,
         "mapper": args.mapper,
         "use_gpu": args.use_gpu,
+        "uncalibrated": args.uncalibrated,
+        "single_view_calibration": args.single_view_calibration,
+        "min_parallax_deg": args.min_parallax_deg,
     }
+    if any(name.startswith("smerf-") for name in args.datasets):
+        metadata["smerf_manifest_version"] = load_smerf_manifest()["version"]
     if any(name.startswith("tartanair-v2-") for name in args.datasets):
         metadata["tartanair_manifest_version"] = load_manifest()["version"]
     metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
@@ -191,6 +192,12 @@ def run_seeds(args: argparse.Namespace) -> None:
 
 def main() -> None:
     args = parse_args(__doc__)
+    unknown = [name for name in args.datasets if name not in _dataset_classes()]
+    if unknown:
+        raise SystemExit(
+            f"Unknown dataset(s): {', '.join(unknown)}. "
+            f"Valid datasets: {', '.join(_dataset_classes())}"
+        )
     if args.seeds is not None:
         run_seeds(args)
     else:

@@ -43,6 +43,12 @@ of commands as an alternative to the automatic reconstruction command::
        --database_path $DATASET_PATH/database.db \
        --image_path $DATASET_PATH/images
 
+    # Optionally replace intrinsics with learned single-view
+    # calibration (AnyCalib) before matching and geometric verification.
+    $ colmap single_view_calibrator \
+       --database_path $DATASET_PATH/database.db \
+       --image_path $DATASET_PATH/images
+
     $ colmap exhaustive_matcher \
        --database_path $DATASET_PATH/database.db
 
@@ -97,15 +103,71 @@ of commands as an alternative to the automatic reconstruction command::
         --input_path $DATASET_PATH/dense/meshed-poisson.ply \
         --output_path $DATASET_PATH/dense/textured
 
+Graceful shutdown and resuming
+------------------------------
+
+The feature extraction and matching commands, ``mapper``,
+``pose_prior_mapper``, ``bundle_adjuster``, ``point_triangulator``,
+``image_registrator``, ``single_view_calibrator``, the image undistortion commands,
+``patch_match_stereo``, and ``stereo_fusion`` handle ``SIGINT`` and ``SIGTERM``
+cooperatively. ``automatic_reconstructor`` supports graceful shutdown when
+using the incremental mapper. The first signal stops work at a safe point and
+writes any usable in-progress results. The process then exits with status 130
+for ``SIGINT`` or 143 for ``SIGTERM``. A second signal terminates immediately
+and may interrupt an output write.
+
+Feature extraction and matching can be resumed by rerunning the same command
+against the same database. PatchMatch can likewise be rerun against the same
+workspace; complete depth and normal maps are skipped. An interrupted
+incremental reconstruction is written to its normal numbered model directory
+and can be continued with ``--input_path``::
+
+    $ colmap mapper \
+        --database_path $DATASET_PATH/database.db \
+        --image_path $DATASET_PATH/images \
+        --input_path $DATASET_PATH/sparse/0 \
+        --output_path $DATASET_PATH/sparse/0
+
+Point triangulation, image registration, and bundle adjustment write their
+usable partial results before exiting. Stereo fusion writes non-empty partial
+results to a sibling path containing ``.partial`` so that an existing completed
+result is not overwritten. Interrupted image undistortion can be restarted by
+rerunning the same command. Ceres optimizations stop between iterations. The
+Caspar bundle-adjustment backend can only stop after its current solver
+invocation. The global mapper does not support graceful shutdown because its
+intermediate reconstructions cannot currently be resumed.
+
+The equivalent pycolmap functions automatically handle ``SIGINT`` (Ctrl-C) by
+performing a graceful shutdown and raising ``KeyboardInterrupt``. For other
+termination events, they accept an optional ``cancellation_token``. Explicit
+cancellation finishes cleanup and then raises ``InterruptedError``. This allows
+applications to connect cloud-preemption signals (like ``SIGTERM``) to the token
+without pycolmap replacing the host application's signal handlers. Automatic
+``SIGINT`` handling requires calling the pycolmap function from Python's main
+thread; use a cancellation token when calling it from another thread::
+
+    import signal
+    import pycolmap
+
+    token = pycolmap.CancellationToken()
+    signal.signal(signal.SIGTERM, lambda *_: token.cancel())
+    pycolmap.incremental_mapping(
+        database_path,
+        image_path,
+        output_path,
+        cancellation_token=token,
+    )
+
 To use the global SfM pipeline instead of the incremental mapper, replace the
 ``mapper`` step with ``global_mapper``. The global mapper depends on good focal
 length priors, so if reliable intrinsics are not available (e.g., from EXIF or
 lab calibration), you should run ``view_graph_calibrator`` first. This step is
 optional but recommended to improve the quality of global SfM, as was always
-the default in `GLOMAP <https://github.com/colmap/glomap>`_. Note that
-``view_graph_calibrator`` modifies camera intrinsics and two-view geometries
-in the database in-place, so it is recommended to work on a copy of the
-database::
+the default in `GLOMAP <https://github.com/colmap/glomap>`_. Alternatively,
+``single_view_calibrator`` can provide learned intrinsics from the images alone
+before matching. Note that ``view_graph_calibrator`` modifies camera
+intrinsics and two-view geometries in the database in-place, so it is
+recommended to work on a copy of the database::
 
     $ colmap feature_extractor \
        --database_path $DATASET_PATH/database.db \
@@ -159,6 +221,7 @@ The available commands can be listed using the command::
 
         Available commands:
           help
+          version
           gui
           automatic_reconstructor
           bundle_adjuster
@@ -166,6 +229,7 @@ The available commands can be listed using the command::
           database_cleaner
           database_creator
           database_merger
+          advancing_front_mesher
           delaunay_mesher
           exhaustive_matcher
           feature_extractor
@@ -203,6 +267,7 @@ The available commands can be listed using the command::
           rig_configurator
           rotation_averager
           sequential_matcher
+          single_view_calibrator
           spatial_matcher
           stereo_fusion
           transitive_matcher
@@ -221,29 +286,35 @@ the available options, e.g.::
 
             -h [ --help ]
             --default_random_seed arg (=0)
-            --log_target arg (=stderr_and_file)
-                                  {stderr, stdout, file, stderr_and_file}
+            --log_target arg (=stderr_and_file)   {stderr, stdout, file, stderr_and_file}
             --log_path arg
             --log_level arg (=0)
-            --log_severity arg (=0)    0:INFO, 1:WARNING, 2:ERROR, 3:FATAL
+            --log_severity arg (=0)               {INFO = 0, WARNING = 1, ERROR = 2, FATAL = 3}
             --log_color arg (=1)
             --project_path arg
             --database_path arg
             --image_path arg
-            --camera_mode arg (=-1)
+            --camera_mode arg (=-1)               Deprecated: use --ImageReader.camera_mode
             --image_list_path arg
-            --descriptor_normalization arg (=l1_root)
-                                                  {'l1_root', 'l2'}
+            --descriptor_normalization arg (=L1_ROOT)
+                                                  {L1_ROOT, L2}
             --ImageReader.mask_path arg
             --ImageReader.camera_model arg (=SIMPLE_RADIAL)
-            --ImageReader.single_camera arg (=0)
+                                                  {SIMPLE_PINHOLE, PINHOLE, SIMPLE_RADIAL, RADIAL, OPENCV, OPENCV_FISHEYE,
+                                                  FULL_OPENCV, FOV, SIMPLE_RADIAL_FISHEYE, RADIAL_FISHEYE, THIN_PRISM_FISHEYE,
+                                                  RAD_TAN_THIN_PRISM_FISHEYE, SIMPLE_DIVISION, DIVISION, SIMPLE_FISHEYE, FISHEYE,
+                                                  EUCM, EQUIRECTANGULAR, SKEWED_PINHOLE}
+            --ImageReader.camera_mode arg (=AUTO) {AUTO, SINGLE, PER_FOLDER, PER_IMAGE, PER_RESOLUTION, PER_FOLDER_AND_RESOLUTION}
+            --ImageReader.single_camera arg (=0)  Deprecated: use --ImageReader.camera_mode SINGLE
             --ImageReader.single_camera_per_folder arg (=0)
+                                                  Deprecated: use --ImageReader.camera_mode PER_FOLDER
             --ImageReader.single_camera_per_image arg (=0)
+                                                  Deprecated: use --ImageReader.camera_mode PER_IMAGE
             --ImageReader.existing_camera_id arg (=-1)
             --ImageReader.camera_params arg
             --ImageReader.default_focal_length_factor arg (=1.2)
             --ImageReader.camera_mask_path arg
-            --FeatureExtraction.type arg (=SIFT)
+            --FeatureExtraction.type arg (=SIFT)  {SIFT, ALIKED_N16ROT, ALIKED_N32, LOMA_B, LOMA_B128}
             --FeatureExtraction.max_image_size arg (=3200)
             --FeatureExtraction.num_threads arg (=-1)
             --FeatureExtraction.use_gpu arg (=1)
@@ -264,7 +335,9 @@ the available options, e.g.::
 
 
 The available options can either be provided directly from the command-line or
-through a ``.ini`` file provided to ``--project_path``.
+through a ``.ini`` file provided to ``--project_path``. When an option is
+specified in both places, the command-line value takes precedence, and options
+may be split across the two sources.
 
 
 Commands
@@ -279,10 +352,15 @@ available as ``colmap [command]``:
 - ``automatic_reconstructor``: Automatically reconstruct sparse and dense model
   for a set of input images. Key options include ``--quality`` (LOW, MEDIUM,
   HIGH, EXTREME), ``--data_type`` (INDIVIDUAL, VIDEO, INTERNET) to tune settings
-  for different capture scenarios, ``--feature`` (SIFT, ALIKED, LOMA, LOMA128)
-  to select the feature extraction algorithm, ``--mapper`` (INCREMENTAL,
-  HIERARCHICAL, GLOBAL) to choose the SfM pipeline, and ``--mesher`` (POISSON,
-  DELAUNAY, ADVANCING_FRONT) to select the surface reconstruction method.
+  for different capture scenarios, ``--feature`` (SIFT, ALIKED, LOMA, LOMA128,
+  FLEXGLUE) to select the feature extraction and matching algorithm,
+  ``--max_num_features`` to override the maximum number of features per image,
+  ``--mapper`` (INCREMENTAL, HIERARCHICAL, GLOBAL) to choose the SfM pipeline,
+  and ``--mesher`` (POISSON, DELAUNAY, ADVANCING_FRONT) to select the surface
+  reconstruction method.
+  ``--single_view_calibration`` enables learned single-view calibration
+  after feature extraction (ignored if explicit ``--camera_params`` are given);
+  ``--SingleViewCalibration.*`` tunes the calibration backend.
 
 - ``project_generator``: Generate project files at different quality settings.
 
@@ -302,7 +380,9 @@ available as ``colmap [command]``:
   improve match verification results.
 
 - ``mapper``: Sparse 3D reconstruction / mapping of the dataset using SfM after
-  performing feature extraction and matching.
+  performing feature extraction and matching. Pass
+  ``--Mapper.use_prior_position 1`` to incorporate position priors (e.g., GPS)
+  from the database.
 
 - ``global_mapper``: Sparse 3D reconstruction using the global SfM pipeline.
   Unlike the incremental ``mapper``, the global approach solves for all camera
@@ -313,7 +393,8 @@ available as ``colmap [command]``:
   camera intrinsics and estimate relative poses from the view graph, or provide
   camera calibrations manually.
 
-- ``pose_prior_mapper``: Sparse 3D reconstruction / mapping using pose priors.
+- ``pose_prior_mapper``: Deprecated alias for
+  ``mapper --Mapper.use_prior_position 1``.
 
 - ``hierarchical_mapper``: Sparse 3D reconstruction / mapping of the dataset
   using hierarchical SfM after performing feature extraction and matching.
@@ -375,10 +456,16 @@ available as ``colmap [command]``:
 
 - ``bundle_adjuster``: Run global bundle adjustment on a reconstructed scene,
   e.g., when a refinement of the intrinsics is needed or
-  after running the ``image_registrator``. The solver backend is selected via
-  ``--BundleAdjustment.backend`` (``CERES`` or ``CASPAR``). Caspar [caspar]_ is
-  an experimental GPU-accelerated backend; see :doc:`faq` for details and
-  limitations.
+  after running the ``image_registrator``. Pass ``--database_path`` (from the
+  same database the model was built from, so ``image_id`` values match) together
+  with ``--BundleAdjustment.use_prior_position 1`` to include position priors;
+  when at least 3 valid priors are present (with at least one variable camera
+  pose), the output model is aligned into the prior frame, so run
+  ``model_aligner`` afterwards if another target coordinate frame is needed;
+  otherwise, a warning is logged and the priors are ignored.
+  The solver backend is selected via ``--BundleAdjustment.backend`` (``CERES``
+  or ``CASPAR``). Caspar [caspar]_ is an experimental GPU-accelerated backend;
+  see :doc:`faq` for details and limitations.
 
 - ``database_cleaner``: Clean specific or all database tables.
 
@@ -426,7 +513,8 @@ available as ``colmap [command]``:
   extracted images. This is an offline procedure and can be run once, while the
   same vocabulary tree can be reused for other datasets. Note that, as a rule of
   thumb, you should use at least 10-100 times more features than visual words.
-  Pre-trained trees can be downloaded from https://demuc.de/colmap/.
+  Pre-trained trees are downloaded automatically by default and are also
+  available on https://github.com/colmap/colmap/releases.
   This is useful if you want to build a custom tree with a different trade-off
   in terms of precision/recall vs. speed.
 
@@ -440,6 +528,14 @@ available as ``colmap [command]``:
   geometric relations. Should be run before ``global_mapper``, if no good
   prior camera intrinsics are known, since the global mapper
   depends on reasonably good focal length priors to perform well.
+
+- ``single_view_calibrator``: Calibrate camera intrinsics from single images with a
+  learned model (AnyCalib), replacing e.g. EXIF-based initialization. Run
+  after ``feature_extractor`` and before matching and mapping, or enable
+  ``--single_view_calibration`` in ``automatic_reconstructor``. Supports
+  ``--image_list_path`` to calibrate a subset of the database images. Each
+  camera keeps its existing model unless ``--SingleViewCalibration.camera_model``
+  explicitly converts all cameras to the given model.
 
 
 Visualization
@@ -457,8 +553,9 @@ reconstruction pipelines, COLMAP offers you the following possibilities:
   via the COLMAP GUI by importing ``fused.ply``: choose
   ``File > Import Model from...`` and then select the file ``fused.ply``.
 
-- The dense mesh model ``meshed-*.ply`` obtained with the ``poisson_mesher`` or
-  the ``delaunay_mesher`` can currently not be visualized with COLMAP, instead
+- The dense mesh model ``meshed-*.ply`` obtained with ``poisson_mesher``,
+  ``delaunay_mesher``, or ``advancing_front_mesher`` can currently not be
+  visualized with COLMAP; instead
   you can use an external viewer, such as Meshlab. Use the ``mesh_simplifier``
   command to reduce the mesh size for faster visualization or downstream
   processing. Use the ``mesh_texturer`` command to produce a textured mesh

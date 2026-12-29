@@ -1,35 +1,10 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
+#include "colmap/util/hash_containers.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/string.h"
 #include "colmap/util/types.h"
 
 #include <filesystem>
@@ -100,6 +75,16 @@ class BaseOptionManager {
               bool allow_unregistered = true);
   void Write(const std::filesystem::path& path) const;
 
+  enum class OptionSource {
+    DEFAULT = 0,
+    CONFIG_FILE = 1,
+    COMMAND_LINE = 2,
+  };
+
+  // Returns where an option's value came from during the last Parse() or
+  // Read(). COMMAND_LINE > CONFIG_FILE > DEFAULT.
+  OptionSource GetOptionSource(const std::string& name) const;
+
   std::shared_ptr<std::filesystem::path> project_path;
   std::shared_ptr<std::filesystem::path> database_path;
   std::shared_ptr<std::filesystem::path> image_path;
@@ -107,6 +92,14 @@ class BaseOptionManager {
  protected:
   template <typename T>
   void RegisterOption(const std::string& name, const T* option);
+
+  // Mark an option group as added. Returns false if the group was already
+  // added, in which case the caller must return early to keep Add*Options()
+  // calls idempotent.
+  bool RegisterOptionGroupOnce(const std::string& option_group);
+
+  // Whether the option group was added through RegisterOptionGroupOnce().
+  bool HasOptionGroup(const std::string& option_group) const;
 
   // Hook for subclasses to perform post-parse processing.
   // Called after successful parsing but before Check().
@@ -137,13 +130,13 @@ class BaseOptionManager {
   struct EnumOptionInfo {
     std::string value;            // String value for parsing
     std::function<void()> apply;  // Callback to apply string->enum conversion
+    std::function<void()> sync;   // Callback to sync enum->string before Write
   };
   std::vector<std::unique_ptr<EnumOptionInfo>> enum_options_;
 
-  bool added_random_options_ = false;
-  bool added_log_options_ = false;
-  bool added_database_options_ = false;
-  bool added_image_options_ = false;
+  // Names of the option groups added so far. Shared with subclasses, so that
+  // all Add*Options() calls are idempotent through RegisterOptionGroupOnce().
+  FlatHashSet<std::string> added_option_groups_;
 
  private:
   // Non-virtual implementations called from constructor and virtual methods.
@@ -154,8 +147,15 @@ class BaseOptionManager {
   // Apply string->enum conversions for all registered enum options.
   void ApplyEnumConversions();
 
+  // Record options in `vmap` that are not defaulted at `source` (first-writer
+  // wins, so COMMAND_LINE is recorded before CONFIG_FILE).
+  void RecordOptionSources(const boost::program_options::variables_map& vmap,
+                           OptionSource source);
+
   // Map simplified log output options to glog flags.
   void ApplyLogFlags();
+
+  FlatHashMap<std::string, OptionSource> option_sources_;
 };
 
 template <typename T>
@@ -240,6 +240,9 @@ void BaseOptionManager::AddDefaultEnumOption(
   EnumOptionInfo* info_ptr = info.get();
   info->apply = [info_ptr, option, from_string_fn]() {
     *option = from_string_fn(info_ptr->value);
+  };
+  info->sync = [info_ptr, option, to_string_fn]() {
+    info_ptr->value = std::string(to_string_fn(*option));
   };
 
   // Register as a string option pointing to our storage

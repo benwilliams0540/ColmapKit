@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
@@ -34,6 +7,8 @@
 #include <QtCore>
 #include <QtWidgets>
 #include <filesystem>
+#include <functional>
+#include <string_view>
 
 namespace colmap {
 
@@ -71,6 +46,26 @@ class OptionsWidget : public QWidget {
                                      double step = 0.01,
                                      int decimals = 2);
   QCheckBox* AddOptionBool(bool* option, const std::string& label_text);
+  // Adds a combo box for an enum whose values are contiguous starting at 0.
+  template <typename EnumType, typename StringsContainer>
+  QComboBox* AddOptionEnum(EnumType* option,
+                           const std::string& label_text,
+                           const StringsContainer& names) {
+    QComboBox* combo = new QComboBox(this);
+    for (const std::string_view name : names) {
+      combo->addItem(QString::fromUtf8(name.data(), name.size()));
+    }
+    combo->setCurrentIndex(static_cast<int>(*option));
+    AddOptionRow(label_text, combo, option);
+    options_enum_.emplace_back(
+        [combo, option]() {
+          combo->setCurrentIndex(static_cast<int>(*option));
+        },
+        [combo, option]() {
+          *option = static_cast<EnumType>(combo->currentIndex());
+        });
+    return combo;
+  }
   QLineEdit* AddOptionText(std::string* option, const std::string& label_text);
   QLineEdit* AddOptionFilePath(std::filesystem::path* option,
                                const std::string& label_text);
@@ -108,8 +103,26 @@ class OptionsWidget : public QWidget {
   std::vector<std::pair<QDoubleSpinBox*, double*>> options_double_;
   std::vector<std::pair<QDoubleSpinBox*, double*>> options_double_log_;
   std::vector<std::pair<QCheckBox*, bool*>> options_bool_;
+  std::vector<std::pair<std::function<void()>, std::function<void()>>>
+      options_enum_;
   std::vector<std::pair<QLineEdit*, std::string*>> options_text_;
   std::vector<std::pair<QLineEdit*, std::filesystem::path*>> options_path_;
+
+ private:
+  QLabel* CreateRowLabel(const std::string& label_text);
+  QLineEdit* AddOptionPath(std::filesystem::path* option,
+                           const std::string& label_text,
+                           bool directory);
+
+  template <typename Key>
+  static void SetRowVisible(
+      NodeHashMap<Key, std::pair<QLabel*, QWidget*>>& rows,
+      const Key& key,
+      bool visible) {
+    auto& row = rows.at(key);
+    row.first->setVisible(visible);
+    row.second->setVisible(visible);
+  }
 };
 
 }  // namespace colmap

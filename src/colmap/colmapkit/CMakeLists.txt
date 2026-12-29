@@ -3,8 +3,6 @@
 
 set(FOLDER_NAME "colmapkit")
 
-find_package(JPEG REQUIRED)
-
 set(COLMAPKIT_PUBLIC_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/colmapkit.h")
 set(COLMAPKIT_SOURCE_REVISION "" CACHE STRING
     "Exact source identity embedded in ColmapKit runtime evidence")
@@ -33,7 +31,8 @@ COLMAP_ADD_LIBRARY(
     SRCS
         colmapkit.h colmapkit.cc colmapkit_v2.cc frame_feature_extraction.cc
         frame_feature_extraction_internal.h frame_feature_import.cc
-        model_postprocessing.cc
+        model_postprocessing.cc named_values.h named_values.cc
+        rough_pose_seed.h rough_pose_seed.cc
     PUBLIC_LINK_LIBS
         ${COLMAPKIT_PUBLIC_LINK_LIBS}
     PRIVATE_LINK_LIBS
@@ -56,6 +55,8 @@ if(COLMAPKIT_FRAMEWORK_ENABLED)
         frame_feature_extraction.cc
         frame_feature_import.cc
         model_postprocessing.cc
+        named_values.cc
+        rough_pose_seed.cc
         ${COLMAPKIT_PUBLIC_HEADER}
     )
     set_target_properties(ColmapKit PROPERTIES
@@ -84,17 +85,8 @@ if(COLMAPKIT_FRAMEWORK_ENABLED)
         ${COLMAPKIT_PRIVATE_LINK_LIBS}
     )
     if(SIFT_METAL_ENABLED)
-        get_property(COLMAPKIT_SIFT_METALLIB GLOBAL PROPERTY
-                     COLMAP_SIFT_METAL_METALLIB)
-        if(NOT COLMAPKIT_SIFT_METALLIB)
-            message(FATAL_ERROR
-                "SIFT_METAL_ENABLED requires a generated sift.metallib")
-        endif()
-        set_source_files_properties("${COLMAPKIT_SIFT_METALLIB}" PROPERTIES
-            GENERATED TRUE
-            MACOSX_PACKAGE_LOCATION Resources
-        )
-        target_sources(ColmapKit PRIVATE "${COLMAPKIT_SIFT_METALLIB}")
+        # sift.metallib is embedded offline into colmap_sift_metal; no sidecar
+        # Resources/sift.metallib file is packaged in ColmapKit.framework.
         add_dependencies(ColmapKit colmap_sift_metal_metallib)
     endif()
     add_custom_command(TARGET ColmapKit POST_BUILD
@@ -137,6 +129,30 @@ COLMAP_ADD_TEST(
     NAME model_postprocessing_test
     SRCS
         model_postprocessing_test.cc
+    LINK_LIBS
+        colmap_colmapkit
+)
+
+COLMAP_ADD_TEST(
+    NAME named_values_test
+    SRCS
+        named_values_test.cc
+    LINK_LIBS
+        colmap_colmapkit
+)
+
+COLMAP_ADD_TEST(
+    NAME rough_pose_seed_test
+    SRCS
+        rough_pose_seed_test.cc
+    LINK_LIBS
+        colmap_colmapkit
+)
+
+COLMAP_ADD_TEST(
+    NAME sparse_reconstruction_inputs_test
+    SRCS
+        sparse_reconstruction_inputs_test.cc
     LINK_LIBS
         colmap_colmapkit
 )

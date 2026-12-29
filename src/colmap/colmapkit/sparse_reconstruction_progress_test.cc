@@ -272,7 +272,7 @@ TEST(ColmapKitSparseReconstructionProgress,
             COLMAPKIT_STATUS_OK)
       << extended_result.message;
   EXPECT_EQ(extended_result.struct_size, sizeof(extended_result));
-  EXPECT_EQ(extended_result.sparse_reconstruction_abi_version, 2u);
+  EXPECT_EQ(extended_result.sparse_reconstruction_abi_version, 3u);
   EXPECT_EQ(extended_result.requested_extraction_num_threads, 2);
   EXPECT_EQ(extended_result.requested_matching_num_threads, 3);
   EXPECT_EQ(extended_result.requested_mapper_num_threads, 2);

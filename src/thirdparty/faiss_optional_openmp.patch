@@ -1,21 +1,24 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 87698e6..47965a8 100644
+index 455c508..c63b529 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -73,6 +73,8 @@ option(FAISS_ENABLE_PYTHON "Build Python extension." ON)
+@@ -95,6 +95,8 @@ option(FAISS_ENABLE_PYTHON "Build Python extension." ON)
  option(FAISS_ENABLE_C_API "Build C API." OFF)
  option(FAISS_ENABLE_EXTRAS "Build extras like benchmarks and demos" ON)
  option(FAISS_USE_LTO "Enable Link-Time optimization" OFF)
 +option(FAISS_ENABLE_OPENMP "Enable OpenMP parallelism." ON)
 +set(FAISS_OPENMP_STUB_INCLUDE_DIR "" CACHE PATH "Serial OpenMP compatibility include directory")
- option(FAISS_ENABLE_SVS "Enable SVS (Intel(R) Scalable Vector Search) integration." OFF)
- set(FAISS_SVS_RUNTIME_VERSION "v0" CACHE STRING "Version of the SVS runtime API to use")
- set_property(CACHE FAISS_SVS_RUNTIME_VERSION PROPERTY STRINGS "v0")
+ option(FAISS_WARNINGS_AS_ERRORS "Fail the build of the Faiss library on compiler warnings (GCC and Clang)." OFF)
+ if(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+   set(_FAISS_METAL_DEFAULT ON)
 diff --git a/faiss/CMakeLists.txt b/faiss/CMakeLists.txt
-index 93ad5cf..4656db8 100644
+index fdc59a0..6d604e6 100644
 --- a/faiss/CMakeLists.txt
 +++ b/faiss/CMakeLists.txt
-@@ -539,8 +539,23 @@ endif()
+@@ -821,12 +821,27 @@ if(FAISS_USE_LTO)
+   endif()
+ endif()
+ 
 -find_package(OpenMP REQUIRED)
 -target_link_libraries(faiss PRIVATE OpenMP::OpenMP_CXX)
 -target_link_libraries(faiss_avx2 PRIVATE OpenMP::OpenMP_CXX)
@@ -43,6 +46,6 @@ index 93ad5cf..4656db8 100644
 +      $<BUILD_INTERFACE:${FAISS_OPENMP_STUB_INCLUDE_DIR}>)
 +  endforeach()
 +endif()
--
-+
+ 
  if(FAISS_ENABLE_MKL)
+   find_package(MKL)

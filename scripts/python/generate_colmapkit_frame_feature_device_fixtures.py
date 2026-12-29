@@ -7,7 +7,6 @@ import pathlib
 import subprocess
 import tempfile
 
-
 WIDTH = 1024
 HEIGHT = 768
 
@@ -39,7 +38,8 @@ def main() -> None:
         with tempfile.TemporaryDirectory() as temporary:
             ppm = pathlib.Path(temporary) / f"frame-{index:02d}.ppm"
             ppm.write_bytes(
-                f"P6\n{WIDTH} {HEIGHT}\n255\n".encode("ascii") + pixel_bytes(seed)
+                f"P6\n{WIDTH} {HEIGHT}\n255\n".encode("ascii")
+                + pixel_bytes(seed)
             )
             subprocess.run(
                 [

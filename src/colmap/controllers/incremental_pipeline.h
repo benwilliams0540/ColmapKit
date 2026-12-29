@@ -1,43 +1,21 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
+#include "colmap/math/math.h"
+#include "colmap/scene/camera.h"
 #include "colmap/scene/reconstruction_manager.h"
 #include "colmap/sfm/incremental_mapper.h"
 #include "colmap/util/base_controller.h"
 #include "colmap/util/hash_containers.h"
 
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <Eigen/Core>
 
 namespace colmap {
 
@@ -95,14 +73,28 @@ struct IncrementalPipelineOptions {
   int random_seed = -1;
 
   // Thresholds for filtering images with degenerate intrinsics.
-  double min_focal_length_ratio = 0.1;
-  double max_focal_length_ratio = 10.0;
-  double max_extra_param = 1.0;
+  double min_focal_length_ratio = kDefaultMinFocalLengthRatio;
+  double max_focal_length_ratio = kDefaultMaxFocalLengthRatio;
+  double max_extra_param = kDefaultMaxExtraParam;
 
   // Which camera parameters to optimize during the reconstruction.
   bool ba_refine_focal_length = true;
   bool ba_refine_principal_point = false;
   bool ba_refine_extra_params = true;
+
+  // Weight for a soft Gaussian prior pulling refined camera extra parameters
+  // toward each model's neutral default (not a user-provided calibration)
+  // during bundle adjustment. A weight of 0 disables the prior. See
+  // BundleAdjustmentOptions::camera_prior.extra_params_weight for details.
+  double ba_extra_params_prior_weight = 5.0;
+
+  // Whether to constrain the camera intrinsics during bundle adjustment to
+  // the same bounds that the degenerate intrinsics filter above applies. Note
+  // that because bounded parameters stay within these thresholds, the post-BA
+  // bogus-intrinsics reset filter will not trigger for refined groups. AUTO
+  // enables bounds for models whose projection can fail outside a parameter
+  // domain (currently EUCM). See BundleAdjustmentOptions::camera_bounds.
+  CameraParamBoundsMode ba_bound_camera_params = CameraParamBoundsMode::AUTO;
 
   // Whether to optimize rig poses during the reconstruction.
   bool ba_refine_sensor_from_rig = true;
@@ -142,6 +134,16 @@ struct IncrementalPipelineOptions {
   // GPU device index for bundle adjustment (-1 = auto-select).
   std::string ba_gpu_index = "-1";
 
+  // Image-count thresholds for automatic Ceres solver selection in both local
+  // and global bundle adjustment. These do not affect the Caspar backend.
+  // The defaults mirror CeresBundleAdjustmentOptions; the
+  // DefaultSolverThresholds test guards against drift.
+  int ba_min_num_images_gpu_solver = 50;
+  int ba_max_num_images_direct_dense_cpu_solver = 50;
+  int ba_max_num_images_direct_sparse_cpu_solver = 1000;
+  int ba_max_num_images_direct_dense_gpu_solver = 200;
+  int ba_max_num_images_direct_sparse_gpu_solver = 4000;
+
   // Bundle adjustment solver backend for local bundle adjustment.
   BundleAdjustmentBackend ba_local_backend = BundleAdjustmentBackend::CERES;
 
@@ -151,12 +153,21 @@ struct IncrementalPipelineOptions {
   // Whether to use priors on the camera positions.
   bool use_prior_position = false;
 
+  // Per-axis fallback position standard deviation [m] (East, North, Up for ENU
+  // / GPS priors) used when a PosePrior lacks a finite covariance matrix, or
+  // unconditionally when overwrite_prior_position_covariance is true.
+  Eigen::Vector3d prior_position_stddev = Eigen::Vector3d::Ones();
+
+  // Whether to ignore per-prior covariances and overwrite them in memory with
+  // diag(prior_position_stddev^2). Does not mutate the database.
+  bool overwrite_prior_position_covariance = false;
+
   // Whether to use a robust loss on prior camera positions.
   bool use_robust_loss_on_prior_position = false;
 
   // Threshold on the residual for the robust position prior loss
-  // (chi2 for 3DOF at 95% = 7.815).
-  double prior_position_loss_scale = 7.815;
+  // (sqrt of chi2 for 3DOF at 95% = 2.795).
+  double prior_position_loss_scale = std::sqrt(kChiSquare95ThreeDof);
 
   // Path to a folder with reconstruction snapshots during incremental
   // reconstruction. Snapshots will be saved according to the specified

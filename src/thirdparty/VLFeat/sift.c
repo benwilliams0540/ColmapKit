@@ -925,7 +925,9 @@ vl_sift_new (int width, int height,
   size_t tempSize = sizeof(vl_sift_pix) * nel ;
   size_t octaveSize = sizeof(vl_sift_pix) * nel * (nlevels + 3) ;
   size_t dogSize = sizeof(vl_sift_pix) * nel * (nlevels + 2) ;
-  size_t gradSize = sizeof(vl_sift_pix) * nel * 2 * (nlevels + 2) ;
+  /* Only levels s_min + 1 through s_max - 2 contain gradients. */
+  size_t gradSize = sizeof(vl_sift_pix) * nel * 2
+                  * (nlevels > 0 ? nlevels : nlevels + 2) ;
 
   if (! f) return NULL ;
   f->temp = NULL ;
@@ -1015,7 +1017,7 @@ vl_sift_delete (VlSiftFilt* f)
     size_t dogSize = sizeof(vl_sift_pix) * nel
                    * (f->s_max - f->s_min) ;
     size_t gradSize = sizeof(vl_sift_pix) * nel * 2
-                    * (f->s_max - f->s_min) ;
+                    * (f->S > 0 ? f->S : f->s_max - f->s_min) ;
     if (f->keys) vl_free (f->keys) ;
     vl_sift_workspace_free (f->grad, gradSize) ;
     vl_sift_workspace_free (f->dog, dogSize) ;
@@ -1064,6 +1066,7 @@ vl_sift_process_first_octave (VlSiftFilt *f, vl_sift_pix const *im)
 
   /* restart from the first */
   f->o_cur = o_min ;
+  f->grad_o = o_min - 1 ;
   f->nkeys = 0 ;
   w = f-> octave_width  = VL_SHIFT_LEFT(f->width,  - f->o_cur) ;
   h = f-> octave_height = VL_SHIFT_LEFT(f->height, - f->o_cur) ;
@@ -1657,8 +1660,8 @@ vl_sift_calc_keypoint_orientations (VlSiftFilt *f,
   vl_sift_pix const * pt ;
   int xs, ys, iter, i ;
 
-  /* skip if the keypoint octave is not current */
-  if(k->o != f->o_cur)
+  /* Gradients require at least a 2x2 octave; also check the octave. */
+  if(w < 2 || h < 2 || k->o != f->o_cur)
     return 0 ;
 
   /* skip the keypoint if it is out of bounds */
@@ -2042,8 +2045,10 @@ vl_sift_calc_keypoint_descriptor (VlSiftFilt *f,
   vl_sift_pix const *pt ;
   vl_sift_pix       *dpt ;
 
-  /* check bounds */
-  if(k->o  != f->o_cur        ||
+  /* Enforce the gradient geometry requirement before checking bounds. */
+  if(w     <  2               ||
+     h     <  2               ||
+     k->o  != f->o_cur        ||
      xi    <  0               ||
      xi    >= w               ||
      yi    <  0               ||

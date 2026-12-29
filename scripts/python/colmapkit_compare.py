@@ -65,7 +65,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--generate-only",
         action="store_true",
-        help="Generate the requested fixture without running either reconstruction pipeline.",
+        help="Generate the requested fixture without running either "
+        "reconstruction pipeline.",
     )
     parser.add_argument("--fixture-seed", type=int, default=4)
     parser.add_argument("--fixture-image-count", type=int, default=8)
@@ -86,7 +87,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--use-metal-matching",
         action="store_true",
-        help="Use CPU SIFT extraction plus Metal descriptor matching in both runs.",
+        help="Use CPU SIFT extraction plus Metal descriptor matching in both "
+        "runs.",
     )
     parser.add_argument(
         "--allow-metal-fallback",
@@ -95,9 +97,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--min-registered-images", type=int, default=3)
     parser.add_argument("--max-registered-image-delta", type=int, default=1)
-    parser.add_argument("--max-sparse-point-delta-ratio", type=float, default=0.35)
-    parser.add_argument("--max-observation-delta-ratio", type=float, default=0.35)
-    parser.add_argument("--max-reprojection-error-delta", type=float, default=0.5)
+    parser.add_argument(
+        "--max-sparse-point-delta-ratio", type=float, default=0.35
+    )
+    parser.add_argument(
+        "--max-observation-delta-ratio", type=float, default=0.35
+    )
+    parser.add_argument(
+        "--max-reprojection-error-delta", type=float, default=0.5
+    )
     parser.add_argument("--force", action="store_true")
     return parser.parse_args()
 
@@ -105,7 +113,9 @@ def parse_args() -> argparse.Namespace:
 def check_args(args: argparse.Namespace) -> None:
     if args.generate_only:
         if not args.generate_synthetic_fixture:
-            raise SystemExit("--generate-only requires --generate-synthetic-fixture.")
+            raise SystemExit(
+                "--generate-only requires --generate-synthetic-fixture."
+            )
         return
     if args.colmap_bin is None:
         raise SystemExit("Pass --colmap-bin unless --generate-only is used.")
@@ -114,7 +124,9 @@ def check_args(args: argparse.Namespace) -> None:
     if not args.colmap_bin.exists():
         raise SystemExit(f"Missing COLMAP binary: {args.colmap_bin}")
     if not args.colmapkit_bin.exists():
-        raise SystemExit(f"Missing ColmapKit sample binary: {args.colmapkit_bin}")
+        raise SystemExit(
+            f"Missing ColmapKit sample binary: {args.colmapkit_bin}"
+        )
     if args.image_dir is None and not args.generate_synthetic_fixture:
         raise SystemExit("Pass --image-dir or --generate-synthetic-fixture.")
     if args.image_dir is not None and not args.image_dir.is_dir():
@@ -123,7 +135,9 @@ def check_args(args: argparse.Namespace) -> None:
         raise SystemExit(f"Missing image list: {args.image_list_path}")
     if args.run_dir.exists() and any(args.run_dir.iterdir()):
         if not args.force:
-            raise SystemExit(f"Refusing to overwrite non-empty run dir: {args.run_dir}")
+            raise SystemExit(
+                f"Refusing to overwrite non-empty run dir: {args.run_dir}"
+            )
         shutil.rmtree(args.run_dir)
 
 
@@ -174,7 +188,9 @@ def cross(
     )
 
 
-def dot(lhs: tuple[float, float, float], rhs: tuple[float, float, float]) -> float:
+def dot(
+    lhs: tuple[float, float, float], rhs: tuple[float, float, float]
+) -> float:
     return lhs[0] * rhs[0] + lhs[1] * rhs[1] + lhs[2] * rhs[2]
 
 
@@ -244,11 +260,15 @@ def generate_synthetic_fixture(args: argparse.Namespace) -> Path:
             x = rng.uniform(-1.3, 1.3)
             y = rng.uniform(-0.8, 0.8)
             z = rng.uniform(4.2, 5.0)
-        points.append(((x, y, z), rng.randint(0, 80), rng.choice((2.0, 3.0, 4.0))))
+        points.append(
+            ((x, y, z), rng.randint(0, 80), rng.choice((2.0, 3.0, 4.0)))
+        )
 
     for index in range(args.fixture_image_count):
-        fraction = 0.0 if args.fixture_image_count == 1 else index / (
-            args.fixture_image_count - 1
+        fraction = (
+            0.0
+            if args.fixture_image_count == 1
+            else index / (args.fixture_image_count - 1)
         )
         camera_x = -0.65 + 1.3 * fraction
         camera_center = (camera_x, 0.04 * math.sin(index), 0.0)
@@ -265,14 +285,32 @@ def generate_synthetic_fixture(args: argparse.Namespace) -> Path:
                 continue
             image_x = args.focal_length * cam_x / cam_z + args.width / 2.0
             image_y = args.focal_length * cam_y / cam_z + args.height / 2.0
-            if -20 <= image_x < args.width + 20 and -20 <= image_y < args.height + 20:
+            if (
+                -20 <= image_x < args.width + 20
+                and -20 <= image_y < args.height + 20
+            ):
                 projected.append((cam_z, image_x, image_y, gray, radius))
 
-        for cam_z, image_x, image_y, gray, radius in sorted(projected, reverse=True):
+        for cam_z, image_x, image_y, gray, radius in sorted(
+            projected, reverse=True
+        ):
             scaled_radius = radius * max(0.7, min(1.4, 4.5 / cam_z))
-            draw_disc(pixels, args.width, args.height, image_x, image_y, scaled_radius, gray)
+            draw_disc(
+                pixels,
+                args.width,
+                args.height,
+                image_x,
+                image_y,
+                scaled_radius,
+                gray,
+            )
 
-        write_pgm(image_dir / f"frame_{index:03d}.pgm", args.width, args.height, pixels)
+        write_pgm(
+            image_dir / f"frame_{index:03d}.pgm",
+            args.width,
+            args.height,
+            pixels,
+        )
 
     return image_dir
 
@@ -319,7 +357,9 @@ def run_cli_pipeline(args: argparse.Namespace, image_dir: Path) -> RunMetrics:
         str(args.num_threads),
     ]
     elapsed["feature_extractor"] = run_command(
-        "CLI feature_extractor", feature_command, log_dir / "feature_extractor.log"
+        "CLI feature_extractor",
+        feature_command,
+        log_dir / "feature_extractor.log",
     )
 
     matcher_command = [
@@ -366,10 +406,17 @@ def run_cli_pipeline(args: argparse.Namespace, image_dir: Path) -> RunMetrics:
         str(args.mapper_random_seed),
     ]
     if args.image_list_path is not None:
-        mapper_command += ["--Mapper.image_list_path", str(args.image_list_path)]
-    elapsed["mapper"] = run_command("CLI mapper", mapper_command, log_dir / "mapper.log")
+        mapper_command += [
+            "--Mapper.image_list_path",
+            str(args.image_list_path),
+        ]
+    elapsed["mapper"] = run_command(
+        "CLI mapper", mapper_command, log_dir / "mapper.log"
+    )
 
-    convert_sparse_models(args.colmap_bin, sparse_dir, text_dir, log_dir, elapsed)
+    convert_sparse_models(
+        args.colmap_bin, sparse_dir, text_dir, log_dir, elapsed
+    )
 
     return RunMetrics(
         label="cli",
@@ -380,7 +427,9 @@ def run_cli_pipeline(args: argparse.Namespace, image_dir: Path) -> RunMetrics:
     )
 
 
-def run_colmapkit_pipeline(args: argparse.Namespace, image_dir: Path) -> RunMetrics:
+def run_colmapkit_pipeline(
+    args: argparse.Namespace, image_dir: Path
+) -> RunMetrics:
     run_dir = args.run_dir / "colmapkit"
     sparse_dir = run_dir / "sparse"
     text_dir = run_dir / "sparse-text"
@@ -500,11 +549,15 @@ def summarize_database(database_path: Path) -> DatabaseMetrics:
     metrics = DatabaseMetrics(
         exists=True,
         images=cur.execute("select count(*) from images").fetchone()[0],
-        keypoints=cur.execute("select coalesce(sum(rows), 0) from keypoints").fetchone()[0],
+        keypoints=cur.execute(
+            "select coalesce(sum(rows), 0) from keypoints"
+        ).fetchone()[0],
         descriptors=cur.execute(
             "select coalesce(sum(rows), 0) from descriptors"
         ).fetchone()[0],
-        raw_pairs=cur.execute("select count(*) from matches where rows > 0").fetchone()[0],
+        raw_pairs=cur.execute(
+            "select count(*) from matches where rows > 0"
+        ).fetchone()[0],
         raw_matches=cur.execute(
             "select coalesce(sum(rows), 0) from matches where rows > 0"
         ).fetchone()[0],
@@ -512,7 +565,8 @@ def summarize_database(database_path: Path) -> DatabaseMetrics:
             "select count(*) from two_view_geometries where rows > 0"
         ).fetchone()[0],
         verified_inliers=cur.execute(
-            "select coalesce(sum(rows), 0) from two_view_geometries where rows > 0"
+            "select coalesce(sum(rows), 0) from two_view_geometries "
+            "where rows > 0"
         ).fetchone()[0],
     )
     con.close()
@@ -578,7 +632,10 @@ def summarize_sparse_text(text_dir: Path) -> SparseMetrics:
 
     largest = max(
         components,
-        key=lambda component: (component.registered_images, component.sparse_points),
+        key=lambda component: (
+            component.registered_images,
+            component.sparse_points,
+        ),
     )
     return SparseMetrics(
         exists=True,
@@ -617,7 +674,8 @@ def compare_metrics(
     if colmapkit.sparse.registered_images < args.min_registered_images:
         failures.append(
             "ColmapKit registered image count below threshold: "
-            f"{colmapkit.sparse.registered_images} < {args.min_registered_images}."
+            f"{colmapkit.sparse.registered_images} < "
+            f"{args.min_registered_images}."
         )
 
     registered_delta = abs(
@@ -635,7 +693,8 @@ def compare_metrics(
     if point_delta_ratio > args.max_sparse_point_delta_ratio:
         failures.append(
             "Sparse point delta ratio too high: "
-            f"{point_delta_ratio:.3f} > {args.max_sparse_point_delta_ratio:.3f}."
+            f"{point_delta_ratio:.3f} > "
+            f"{args.max_sparse_point_delta_ratio:.3f}."
         )
 
     observation_delta_ratio = relative_delta(
@@ -644,7 +703,8 @@ def compare_metrics(
     if observation_delta_ratio > args.max_observation_delta_ratio:
         failures.append(
             "Observation delta ratio too high: "
-            f"{observation_delta_ratio:.3f} > {args.max_observation_delta_ratio:.3f}."
+            f"{observation_delta_ratio:.3f} > "
+            f"{args.max_observation_delta_ratio:.3f}."
         )
 
     reprojection_delta = abs(
@@ -654,7 +714,8 @@ def compare_metrics(
     if reprojection_delta > args.max_reprojection_error_delta:
         failures.append(
             "Mean reprojection error delta too high: "
-            f"{reprojection_delta:.3f} > {args.max_reprojection_error_delta:.3f}."
+            f"{reprojection_delta:.3f} > "
+            f"{args.max_reprojection_error_delta:.3f}."
         )
 
     if args.use_metal_matching and not args.allow_metal_fallback:
@@ -700,7 +761,9 @@ def write_report(
         "colmapkit": asdict(colmapkit),
     }
     report_path = args.run_dir / "comparison-report.json"
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    report_path.write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
     print(f"\nWrote {report_path}")
     print(json.dumps(report, indent=2))
 
@@ -738,5 +801,8 @@ if __name__ == "__main__":
     try:
         main()
     except subprocess.CalledProcessError as error:
-        print(f"Command failed with exit code {error.returncode}: {error.cmd}", file=sys.stderr)
-        raise SystemExit(error.returncode)
+        print(
+            f"Command failed with exit code {error.returncode}: {error.cmd}",
+            file=sys.stderr,
+        )
+        raise SystemExit(error.returncode) from error

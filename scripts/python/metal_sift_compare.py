@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
 CAPACITY_DROP_RE = re.compile(
     r"(?P<stage>[A-Za-z0-9_.-]+): .*?observed=(?P<observed>[0-9]+), "
     r"capacity=(?P<capacity>[0-9]+), dropped=(?P<dropped>[0-9]+)"
@@ -108,7 +107,9 @@ def check_input_paths(args: argparse.Namespace) -> None:
     if args.cuda_colmap_bin is not None and not args.cuda_colmap_bin.exists():
         raise SystemExit(f"Missing CUDA COLMAP binary: {args.cuda_colmap_bin}")
     if args.run_dir.exists() and any(args.run_dir.iterdir()):
-        raise SystemExit(f"Refusing to overwrite non-empty run dir: {args.run_dir}")
+        raise SystemExit(
+            f"Refusing to overwrite non-empty run dir: {args.run_dir}"
+        )
 
 
 def run_command(label: str, command: list[str], log_path: Path) -> float:
@@ -267,7 +268,9 @@ def summarize_database(db_path: Path) -> dict[str, int]:
     return summary
 
 
-def cap_table_rows(cur: sqlite3.Cursor, table: str, row_cap: int) -> dict[str, int]:
+def cap_table_rows(
+    cur: sqlite3.Cursor, table: str, row_cap: int
+) -> dict[str, int]:
     rows = cur.execute(
         f"select image_id, rows, data from {table} where rows > ?",
         (row_cap,),
@@ -452,7 +455,9 @@ def build_pipeline_runs(
         for run in extraction_runs
     ]
 
-    metal_run = next(run for run in extraction_runs if run.label == "metal_extractor")
+    metal_run = next(
+        run for run in extraction_runs if run.label == "metal_extractor"
+    )
     metal_full_db = args.run_dir / "databases" / "metal_full.db"
     shutil.copy2(metal_run.db_path, metal_full_db)
     pipelines.append(
@@ -497,7 +502,9 @@ def sort_model_dirs(model_dirs: list[Path]) -> list[Path]:
 def analyze_sparse_models(
     colmap_bin: Path, sparse_dir: Path, log_dir: Path, label: str
 ) -> dict[str, Any]:
-    model_dirs = sort_model_dirs([path for path in sparse_dir.iterdir() if path.is_dir()])
+    model_dirs = sort_model_dirs(
+        [path for path in sparse_dir.iterdir() if path.is_dir()]
+    )
     models = []
     for model_dir in model_dirs:
         log_path = log_dir / f"model_analyzer_{label}_{model_dir.name}.log"
@@ -731,7 +738,8 @@ def write_outputs(
         print(
             "{label}: extract={extraction_seconds}s match={matching_seconds}s "
             "models={model_count} reg_images={largest_registered_images} "
-            "points={largest_sparse_points} observations={largest_observations} "
+            "points={largest_sparse_points} "
+            "observations={largest_observations} "
             "mean_reproj={largest_mean_reprojection_error_px} "
             "logged_drops={metal_logged_rows_dropped}".format(**row)
         )
@@ -750,5 +758,7 @@ if __name__ == "__main__":
     try:
         main()
     except subprocess.CalledProcessError as error:
-        print(f"Command failed with exit code {error.returncode}", file=sys.stderr)
+        print(
+            f"Command failed with exit code {error.returncode}", file=sys.stderr
+        )
         sys.exit(error.returncode)

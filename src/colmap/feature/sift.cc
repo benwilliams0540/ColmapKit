@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/feature/sift.h"
 
@@ -56,7 +29,6 @@
 #include "thirdparty/VLFeat/sift.h"
 
 #include <fstream>
-#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -217,7 +189,7 @@ class SiftCPUFeatureExtractor : public FeatureExtractor {
 
   bool Extract(const Bitmap& bitmap,
                FeatureKeypoints* keypoints,
-               FeatureDescriptors* descriptors) {
+               FeatureDescriptors* descriptors) override {
     THROW_CHECK(bitmap.IsGrey());
     THROW_CHECK_NOTNULL(keypoints);
 
@@ -418,7 +390,7 @@ class CovariantSiftCPUFeatureExtractor : public FeatureExtractor {
 
   bool Extract(const Bitmap& bitmap,
                FeatureKeypoints* keypoints,
-               FeatureDescriptors* descriptors) {
+               FeatureDescriptors* descriptors) override {
     THROW_CHECK(bitmap.IsGrey());
     THROW_CHECK_NOTNULL(keypoints);
 
@@ -478,6 +450,7 @@ class CovariantSiftCPUFeatureExtractor : public FeatureExtractor {
 
     // Copy detected keypoints and clamp when maximum number of features
     // reached.
+    keypoints->clear();
     int prev_octave_scale_idx = std::numeric_limits<int>::max();
     for (int i = 0; i < num_features; ++i) {
       FeatureKeypoint keypoint;
@@ -641,8 +614,8 @@ class SiftGPUFeatureExtractor : public FeatureExtractor {
 
     sift_gpu_args.push_back("./sift_gpu");
 
-#if defined(COLMAP_CUDA_ENABLED)
-    // Use CUDA version by default if darkness adaptivity is disabled.
+#if defined(COLMAP_CUDA_ENABLED) || defined(COLMAP_HIP_ENABLED)
+    // Use the compute backend by default if darkness adaptivity is disabled.
     if (!options.sift->darkness_adaptivity && gpu_indices[0] < 0) {
       gpu_indices[0] = 0;
     }
@@ -651,7 +624,7 @@ class SiftGPUFeatureExtractor : public FeatureExtractor {
       sift_gpu_args.push_back("-cuda");
       sift_gpu_args.push_back(std::to_string(gpu_indices[0]));
     }
-#endif  // COLMAP_CUDA_ENABLED
+#endif  // COLMAP_CUDA_ENABLED || COLMAP_HIP_ENABLED
 
     // Darkness adaptivity (hidden feature). Significantly improves
     // distribution of features. Only available in GLSL version.
@@ -838,9 +811,9 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
     metal_options.upright = mapped_options.upright;
 
     auto extractor = std::make_unique<SiftMetalFeatureExtractor>(options);
-    const int max_image_size = options.EffMaxImageSize();
-    if (!extractor->extractor_.Init(
-            metal_options, max_image_size, max_image_size)) {
+    // Allocate the aspect-aware pyramid lazily from the first image rather
+    // than eagerly reserving a square EffMaxImageSize() pyramid.
+    if (!extractor->extractor_.Init(metal_options, 1, 1)) {
       const sift_metal::StatusReport& status =
           extractor->extractor_.LastStatus();
       LogSiftMetalStatus(status);
@@ -890,33 +863,46 @@ class SiftMetalFeatureExtractor : public FeatureExtractor {
     keypoints->resize(num_features);
     for (size_t i = 0; i < num_features; ++i) {
       const sift_metal::Keypoint& keypoint = metal_result.keypoints[i];
-      (*keypoints)[i] = FeatureKeypoint(keypoint.x + 0.5f,
-                                        keypoint.y + 0.5f,
-                                        keypoint.sigma,
-                                        keypoint.orientation);
+      // SiftMetal already emits COLMAP pixel-center coordinates (+0.5px).
+      (*keypoints)[i] = FeatureKeypoint(
+          keypoint.x, keypoint.y, keypoint.sigma, keypoint.orientation);
     }
 
-    FeatureDescriptorsFloatData descriptors_float(
-        static_cast<Eigen::Index>(num_features), kSiftDescriptorDim);
-    for (size_t i = 0; i < num_features; ++i) {
-      for (int j = 0; j < kSiftDescriptorDim; ++j) {
-        descriptors_float(static_cast<Eigen::Index>(i), j) =
-            metal_result.descriptors[i * kSiftDescriptorDim + j];
-      }
-    }
-
+    // SIFTDescriptor.metal already outputs L2-normalized floats; quantize
+    // directly in-place without an intermediate matrix copy or redundant L2
+    // norm.
+    descriptors->data.resize(static_cast<Eigen::Index>(num_features),
+                             kSiftDescriptorDim);
+    descriptors->type = FeatureExtractorType::SIFT;
     if (options_.sift->normalization ==
         SiftExtractionOptions::Normalization::L2) {
-      L2NormalizeFeatureDescriptors(&descriptors_float);
+      const Eigen::Index count =
+          static_cast<Eigen::Index>(num_features * kSiftDescriptorDim);
+      const float* src = metal_result.descriptors.data();
+      uint8_t* dst = descriptors->data.data();
+      for (Eigen::Index i = 0; i < count; ++i) {
+        dst[i] = TruncateCast<float, uint8_t>(std::round(512.0f * src[i]));
+      }
     } else if (options_.sift->normalization ==
                SiftExtractionOptions::Normalization::L1_ROOT) {
-      L1RootNormalizeFeatureDescriptors(&descriptors_float);
+      for (size_t r = 0; r < num_features; ++r) {
+        const float* row =
+            metal_result.descriptors.data() + r * kSiftDescriptorDim;
+        float l1_norm = 0.0f;
+        for (int c = 0; c < kSiftDescriptorDim; ++c) {
+          l1_norm += std::abs(row[c]);
+        }
+        const float inv_l1 = l1_norm > 0.0f ? (1.0f / l1_norm) : 0.0f;
+        uint8_t* dst_row =
+            descriptors->data.row(static_cast<Eigen::Index>(r)).data();
+        for (int c = 0; c < kSiftDescriptorDim; ++c) {
+          const float v = l1_norm > 0.0f ? std::sqrt(row[c] * inv_l1) : row[c];
+          dst_row[c] = TruncateCast<float, uint8_t>(std::round(512.0f * v));
+        }
+      }
     } else {
       LOG(FATAL_THROW) << "Normalization type not supported";
     }
-
-    descriptors->data = FeatureDescriptorsToUnsignedByte(descriptors_float);
-    descriptors->type = FeatureExtractorType::SIFT;
 
     return true;
   }
@@ -1167,9 +1153,9 @@ Eigen::RowMajorMatrixXf ComputeSiftDistanceMatrix(
     const FeatureDescriptorsData& descriptors1,
     const FeatureDescriptorsData& descriptors2,
     const std::function<bool(Eigen::Index, Eigen::Index)>& guided_filter) {
-  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim>
+  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim, Eigen::RowMajor>
       descriptors1_int = descriptors1.cast<int>();
-  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim>
+  const Eigen::Matrix<int, Eigen::Dynamic, kSiftDescriptorDim, Eigen::RowMajor>
       descriptors2_int = descriptors2.cast<int>();
 
   Eigen::RowMajorMatrixXf distances(descriptors1.rows(), descriptors2.rows());
@@ -1282,18 +1268,14 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
 
     matches->clear();
 
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id1_ == kInvalidImageId ||
-         prev_image_id1_ != image1.image_id)) {
-      index1_ = options_.sift->cpu_descriptor_index_cache->Get(image1.image_id);
-      prev_image_id1_ = image1.image_id;
-    }
-
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id2_ == kInvalidImageId ||
-         prev_image_id2_ != image2.image_id)) {
-      index2_ = options_.sift->cpu_descriptor_index_cache->Get(image2.image_id);
-      prev_image_id2_ = image2.image_id;
+    std::shared_ptr<FeatureDescriptorIndex> index1;
+    std::shared_ptr<FeatureDescriptorIndex> index2;
+    if (!options_.sift->cpu_brute_force_matcher) {
+      auto get_index = [this](const Image& image) {
+        return options_.sift->cpu_descriptor_index_cache->Get(image.image_id);
+      };
+      index1 = index_cache_.GetOrCreate(image1, get_index);
+      index2 = index_cache_.GetOrCreate(image2, get_index);
     }
 
     if (image1.descriptors->data.rows() == 0 ||
@@ -1320,13 +1302,13 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
     Eigen::RowMajorMatrixXi indices_2to1;
     Eigen::RowMajorMatrixXf l2_dists_2to1;
 
-    THROW_CHECK_NOTNULL(index2_)->Search(
+    THROW_CHECK_NOTNULL(index2)->Search(
         /*num_neighbors=*/2,
         image1.descriptors->ToFloat(),
         indices_1to2,
         l2_dists_1to2);
     if (options_.sift->cross_check) {
-      THROW_CHECK_NOTNULL(index1_)->Search(
+      THROW_CHECK_NOTNULL(index1)->Search(
           /*num_neighbors=*/2,
           image2.descriptors->ToFloat(),
           indices_2to1,
@@ -1351,20 +1333,6 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
     ThrowCheckFeatureTypesMatch(image1, image2, /*check_keypoints=*/true);
 
     two_view_geometry->inlier_matches.clear();
-
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id1_ == kInvalidImageId ||
-         prev_image_id1_ != image1.image_id)) {
-      index1_ = options_.sift->cpu_descriptor_index_cache->Get(image1.image_id);
-      prev_image_id1_ = image1.image_id;
-    }
-
-    if (!options_.sift->cpu_brute_force_matcher &&
-        (prev_image_id2_ == kInvalidImageId ||
-         prev_image_id2_ != image2.image_id)) {
-      index2_ = options_.sift->cpu_descriptor_index_cache->Get(image2.image_id);
-      prev_image_id2_ = image2.image_id;
-    }
 
     const bool use_essential_matrix =
         UseEssentialMatrixForGuidedMatching(*two_view_geometry);
@@ -1499,10 +1467,8 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
 
  private:
   const FeatureMatchingOptions options_;
-  image_t prev_image_id1_ = kInvalidImageId;
-  image_t prev_image_id2_ = kInvalidImageId;
-  std::shared_ptr<FeatureDescriptorIndex> index1_;
-  std::shared_ptr<FeatureDescriptorIndex> index2_;
+  // Cache descriptor indexes per image to avoid redundant index lookups.
+  ImageFeatureCache<std::shared_ptr<FeatureDescriptorIndex>> index_cache_;
 };
 
 #if defined(COLMAP_METAL_ENABLED)
@@ -1602,15 +1568,17 @@ std::vector<float> PackCamRaysWithJac(const Camera& camera,
 }
 
 // Mutexes for OpenGL version to protect static variables in SiftGPU.
-// CUDA version doesn't need this as it has its own thread safety.
+// The compute backend doesn't need this as it has its own thread safety.
 static std::map<int, std::unique_ptr<std::mutex>> sift_opengl_mutexes_;
 
-enum class SiftBackend { CUDA, GLSL };
+enum class SiftBackend { COMPUTE, GLSL };
 
 class SiftGPUFeatureMatcher : public FeatureMatcher {
  public:
   explicit SiftGPUFeatureMatcher(const FeatureMatchingOptions& options)
-      : options_(options), backend_(SiftBackend::GLSL) {
+      : options_(options),
+        sift_match_gpu_(options.max_num_matches),
+        backend_(SiftBackend::GLSL) {
     THROW_CHECK(options_.sift->Check());
   }
 
@@ -1629,24 +1597,18 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
 
     auto matcher = std::make_unique<SiftGPUFeatureMatcher>(options);
 
-    // Note that the SiftMatchGPU object is not movable (for whatever reason).
-    // If we instead create the object here and move it to the constructor, the
-    // program segfaults inside SiftMatchGPU.
-
-    matcher->sift_match_gpu_ = SiftMatchGPU(options.max_num_matches);
-
-#if defined(COLMAP_CUDA_ENABLED)
+#if defined(COLMAP_CUDA_ENABLED) || defined(COLMAP_HIP_ENABLED)
     if (gpu_indices[0] >= 0) {
       matcher->sift_match_gpu_.SetLanguage(
           SiftMatchGPU::SIFTMATCH_CUDA_DEVICE0 + gpu_indices[0]);
     } else {
       matcher->sift_match_gpu_.SetLanguage(SiftMatchGPU::SIFTMATCH_CUDA);
     }
-    matcher->backend_ = SiftBackend::CUDA;
-#else   // COLMAP_CUDA_ENABLED
+    matcher->backend_ = SiftBackend::COMPUTE;
+#else
     matcher->sift_match_gpu_.SetLanguage(SiftMatchGPU::SIFTMATCH_GLSL);
     matcher->backend_ = SiftBackend::GLSL;
-#endif  // COLMAP_CUDA_ENABLED
+#endif  // COLMAP_CUDA_ENABLED || COLMAP_HIP_ENABLED
 
     if (matcher->sift_match_gpu_.VerifyContextGL() == 0) {
       return nullptr;
@@ -1661,15 +1623,15 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
       return nullptr;
     }
 
-#if !defined(COLMAP_CUDA_ENABLED)
+#if !defined(COLMAP_CUDA_ENABLED) && !defined(COLMAP_HIP_ENABLED)
     if (matcher->sift_match_gpu_.GetMaxSift() < options.max_num_matches) {
       LOG(WARNING) << StringPrintf(
           "OpenGL version of SiftGPU only supports a "
-          "maximum of %d matches - consider changing to CUDA-based "
+          "maximum of %d matches - consider changing to CUDA- or HIP-based "
           "feature matching to avoid this limitation.",
           matcher->sift_match_gpu_.GetMaxSift());
     }
-#endif  // COLMAP_CUDA_ENABLED
+#endif  // !COLMAP_CUDA_ENABLED && !COLMAP_HIP_ENABLED
 
     matcher->sift_match_gpu_.gpu_index = gpu_indices[0];
 
@@ -1972,13 +1934,13 @@ void LoadSiftFeaturesFromTextFile(const std::filesystem::path& path,
 
   std::ifstream file(path);
   THROW_CHECK_FILE_OPEN(file, path);
-  file.imbue(std::locale::classic());
+  SetFullPrecTextStream(file);
 
   std::string line;
 
   std::getline(file, line);
   std::istringstream header_line_stream(line);
-  header_line_stream.imbue(std::locale::classic());
+  SetFullPrecTextStream(header_line_stream);
 
   point2D_t num_features;
   size_t dim;
@@ -1994,7 +1956,7 @@ void LoadSiftFeaturesFromTextFile(const std::filesystem::path& path,
   for (size_t i = 0; i < num_features; ++i) {
     std::getline(file, line);
     std::istringstream feature_line_stream(line);
-    feature_line_stream.imbue(std::locale::classic());
+    SetFullPrecTextStream(feature_line_stream);
 
     float x, y, scale, orientation;
     THROW_CHECK(feature_line_stream >> x >> y >> scale >> orientation);

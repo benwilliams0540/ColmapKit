@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: BSD-3-Clause
 
 # Check if any argument is provided.
 if [ $# -eq 0 ]; then
@@ -36,9 +37,9 @@ DOCKER_ARGS=(
 # --- GPU Detection and Configuration ---
 echo "Testing for GPU acceleration..."
 # A successful `nvidia-smi` call is the most reliable test.
-if docker run --rm --runtime=nvidia "${COLMAP_IMAGE}" nvidia-smi >/dev/null 2>&1; then
-    echo "✅ GPU detected. Using --runtime=nvidia."
-    DOCKER_ARGS+=( --runtime=nvidia )
+if docker run --rm --gpus all "${COLMAP_IMAGE}" nvidia-smi >/dev/null 2>&1; then
+    echo "✅ GPU detected. Using --gpus all."
+    DOCKER_ARGS+=( --gpus all )
 else
     echo "⚠️  GPU not detected. Using CPU mode."
 fi

@@ -1,11 +1,13 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "colmap/feature/aliked.h"
+#include "colmap/feature/flexglue.h"
+#include "colmap/feature/lightglue.h"
+#include "colmap/feature/loma.h"
 #include "colmap/feature/matcher.h"
+#include "colmap/feature/onnx_matchers.h"
 #include "colmap/feature/sift.h"
 #include "colmap/feature/utils.h"
-#ifdef COLMAP_ONNX_ENABLED
-#include "colmap/feature/aliked.h"
-#include "colmap/feature/loma.h"
-#include "colmap/feature/onnx_matchers.h"
-#endif
 
 #include "pycolmap/feature/types.h"
 #include "pycolmap/helpers.h"
@@ -79,9 +81,9 @@ void BindFeatureMatching(py::module& m) {
       .value("LOMA_B128", FeatureMatcherType::LOMA_B128)
       .value("LOMA_R", FeatureMatcherType::LOMA_R)
       .value("LOMA_L", FeatureMatcherType::LOMA_L)
-      .value("LOMA_G", FeatureMatcherType::LOMA_G);
+      .value("LOMA_G", FeatureMatcherType::LOMA_G)
+      .value("FLEXGLUE", FeatureMatcherType::FLEXGLUE);
 
-#ifdef COLMAP_ONNX_ENABLED
   auto PyBruteForceONNXMatchingOptions =
       py::classh<BruteForceONNXMatchingOptions>(m,
                                                 "BruteForceONNXMatchingOptions")
@@ -146,9 +148,9 @@ void BindFeatureMatching(py::module& m) {
                          "Matching filter, matches LG.")
           .def_readwrite("use_bf16",
                          &LomaMatchingOptions::use_bf16,
-                         "Whether to use the bf16 matcher variant when "
-                         "supported by the selected ONNX execution provider "
-                         "(falls back to fp32 otherwise).")
+                         "Whether to use the bf16 matcher variant on CUDA "
+                         "GPUs with compute capability 8.0 or newer (falls "
+                         "back to fp32 otherwise).")
           .def_readwrite("b", &LomaMatchingOptions::b, "LOMA_B model paths.")
           .def_readwrite(
               "b128", &LomaMatchingOptions::b128, "LOMA_B128 model paths.")
@@ -160,7 +162,67 @@ void BindFeatureMatching(py::module& m) {
                          "Brute-force matching options.")
           .def("check", &LomaMatchingOptions::Check);
   MakeDataclass(PyLomaMatchingOptions);
-#endif
+
+  auto PyFlexGlueMatchingOptions =
+      py::classh<FlexGlueMatchingOptions>(m, "FlexGlueMatchingOptions")
+          .def(py::init<>())
+          .def_readwrite("image_path",
+                         &FlexGlueMatchingOptions::image_path,
+                         "Root folder of the images (required), which are "
+                         "read during matching to compute the dense "
+                         "features.")
+          .def_readwrite("filter_threshold",
+                         &FlexGlueMatchingOptions::filter_threshold,
+                         "Minimum match confidence (geometric mean of the "
+                         "confidences of both matching directions).")
+          .def_readwrite(
+              "max_distance_px",
+              &FlexGlueMatchingOptions::max_distance_px,
+              "Maximum distance between a keypoint and the predicted "
+              "correspondence of its mutual nearest neighbor, averaged "
+              "over both matching directions, in pixels of the resized "
+              "descriptor input (512x512 by default). Non-positive "
+              "values disable the check.")
+          .def_readwrite("min_covisibility",
+                         &FlexGlueMatchingOptions::min_covisibility,
+                         "Reject all matches of a pair whose covisibility "
+                         "score is below this value (0 disables it).")
+          .def_readwrite(
+              "early_stop_decay",
+              &FlexGlueMatchingOptions::early_stop_decay,
+              "Early stopping of non-covisible pairs: reject the pair after "
+              "layer k if its covisibility score is below min_covisibility * "
+              "(1 - early_stop_decay)^(9 - k). 1 disables it.")
+          .def_readwrite("feature_cache_size",
+                         &FlexGlueMatchingOptions::feature_cache_size,
+                         "Maximum number of images whose dense features are "
+                         "cached in memory, on the GPU if the models run on "
+                         "a CUDA GPU (~4MB per image).")
+          .def_readwrite("descriptor_model_path",
+                         &FlexGlueMatchingOptions::descriptor_model_path,
+                         "Path to the ONNX model of the dense descriptor.")
+          .def_readwrite("matcher_model_path",
+                         &FlexGlueMatchingOptions::matcher_model_path,
+                         "Path to the ONNX model of the matcher.")
+          .def_readwrite("matcher_model_path_fp16",
+                         &FlexGlueMatchingOptions::matcher_model_path_fp16,
+                         "Path to the ONNX model of the matcher with float16 "
+                         "transformer layers, used on CUDA GPUs.")
+          .def_readwrite("use_fp16",
+                         &FlexGlueMatchingOptions::use_fp16,
+                         "Whether to use the float16 matcher on CUDA GPUs "
+                         "with compute capability 7.0 or newer (falls back to "
+                         "float32 otherwise).")
+          .def_readwrite("num_workers_per_gpu",
+                         &FlexGlueMatchingOptions::num_workers_per_gpu,
+                         "Number of matching worker threads per CUDA GPU that "
+                         "share one FlexGlue matcher instance.")
+          .def_readwrite("num_inferences_per_gpu",
+                         &FlexGlueMatchingOptions::num_inferences_per_gpu,
+                         "Maximum number of concurrent ONNX model inferences "
+                         "per CUDA GPU across the shared worker threads.")
+          .def("check", &FlexGlueMatchingOptions::Check);
+  MakeDataclass(PyFlexGlueMatchingOptions);
 
   auto PySiftMatchingOptions =
       py::classh<SiftMatchingOptions>(m, "SiftMatchingOptions")
@@ -183,11 +245,9 @@ void BindFeatureMatching(py::module& m) {
               "use_metal",
               &SiftMatchingOptions::use_metal,
               "Whether to use the Apple Metal SIFT descriptor matcher.")
-#ifdef COLMAP_ONNX_ENABLED
           .def_readwrite("lightglue",
                          &SiftMatchingOptions::lightglue,
                          "LightGlue matching options.")
-#endif
           .def("check", &SiftMatchingOptions::Check);
   MakeDataclass(PySiftMatchingOptions);
 
@@ -231,18 +291,21 @@ void BindFeatureMatching(py::module& m) {
               "Whether to skip matching images within the same frame. This is "
               "useful for the case of non-overlapping cameras in a rig.")
           .def_readwrite("sift", &FeatureMatchingOptions::sift)
+          .def_readwrite("aliked", &FeatureMatchingOptions::aliked)
+          .def_readwrite("loma", &FeatureMatchingOptions::loma)
+          .def_readwrite("flexglue", &FeatureMatchingOptions::flexglue)
           .def("check", &FeatureMatchingOptions::Check);
-#ifdef COLMAP_ONNX_ENABLED
-  PyFeatureMatchingOptions.def_readwrite("aliked",
-                                         &FeatureMatchingOptions::aliked);
-  PyFeatureMatchingOptions.def_readwrite("loma", &FeatureMatchingOptions::loma);
-#endif
   MakeDataclass(PyFeatureMatchingOptions);
 
   auto PyFeatureMatcherCls =
       py::classh<FeatureMatcher, PyFeatureMatcher>(m, "FeatureMatcher");
 
   PyFeatureMatcherCls
+      .def_static("is_supported",
+                  &FeatureMatcher::IsSupported,
+                  "type"_a,
+                  "Whether the given feature matcher type is supported in this "
+                  "build.")
       .def_static("create",
                   &PyFeatureMatcher::CreateOnDevice,
                   "options"_a = std::nullopt,
@@ -253,19 +316,23 @@ void BindFeatureMatching(py::module& m) {
              const FeatureKeypoints* keypoints1,
              std::shared_ptr<const FeatureDescriptors> descriptors1,
              const FeatureKeypoints* keypoints2,
-             std::shared_ptr<const FeatureDescriptors> descriptors2) {
+             std::shared_ptr<const FeatureDescriptors> descriptors2,
+             const std::string& name1,
+             const std::string& name2) {
             FeatureMatcher::Image image1;
             if (keypoints1) {
               image1.keypoints = std::shared_ptr<const FeatureKeypoints>(
                   std::shared_ptr<void>(), keypoints1);
             }
             image1.descriptors = std::move(descriptors1);
+            image1.name = name1;
             FeatureMatcher::Image image2;
             if (keypoints2) {
               image2.keypoints = std::shared_ptr<const FeatureKeypoints>(
                   std::shared_ptr<void>(), keypoints2);
             }
             image2.descriptors = std::move(descriptors2);
+            image2.name = name2;
             FeatureMatches matches;
             self.Match(image1, image2, &matches);
             return MatchesToMatrix(matches);
@@ -274,8 +341,12 @@ void BindFeatureMatching(py::module& m) {
           "descriptors1"_a,
           "keypoints2"_a,
           "descriptors2"_a,
+          "name1"_a = "",
+          "name2"_a = "",
           "Match features between two images. Keypoints are optional. "
-          "Returns an Nx2 matrix of point2D indices.")
+          "Image names (relative to the image path of the matcher options) "
+          "are only required by matchers that read the image pixels, such as "
+          "FlexGlue. Returns an Nx2 matrix of point2D indices.")
       .def(
           "match_guided",
           [](FeatureMatcher& self,

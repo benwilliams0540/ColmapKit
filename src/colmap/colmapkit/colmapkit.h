@@ -60,7 +60,9 @@ typedef enum ColmapKitStatus {
 typedef enum ColmapKitMatcherKind {
   COLMAPKIT_MATCHER_SEQUENTIAL = 0,
   COLMAPKIT_MATCHER_EXHAUSTIVE = 1,
-  COLMAPKIT_MATCHER_SPATIAL = 2
+  COLMAPKIT_MATCHER_SPATIAL = 2,
+  // Matches exactly the image pairs listed in match_list_path.
+  COLMAPKIT_MATCHER_IMPORTED_PAIRS = 3
 } ColmapKitMatcherKind;
 
 typedef enum ColmapKitModelOutputType {
@@ -133,6 +135,38 @@ typedef struct ColmapKitSparseReconstructionConfig {
   int require_metal_matching;
   // Optional mechanically readable JSON evidence output.
   const char* evidence_path;
+  // Pairing and pose controls, sparse reconstruction ABI version 3. These
+  // fields are ignored for callers whose struct_size ends at evidence_path.
+  // Every path is UTF-8 and every file skips blank lines and "#" comments.
+  //
+  // Text file with one "IMAGE_NAME1 IMAGE_NAME2" pair per line. Names are
+  // relative to image_path and cannot contain spaces. Required by
+  // COLMAPKIT_MATCHER_IMPORTED_PAIRS and ignored by the other matchers.
+  const char* match_list_path;
+  // When nonzero, images in the same sub-folder of image_path share one camera.
+  // Cannot be combined with single_camera.
+  int single_camera_per_folder;
+  // Optional text file with one "IMAGE_NAME LATITUDE LONGITUDE ALTITUDE" line
+  // per image, in WGS84 degrees and meters. The positions are stored as pose
+  // priors before matching, replacing any EXIF position of the same image.
+  // COLMAPKIT_MATCHER_SPATIAL pairs images by these positions. They do not
+  // constrain bundle adjustment.
+  const char* position_prior_path;
+  // Optional text file with one "IMAGE_NAME QW QX QY QZ TX TY TZ" line per
+  // image: an approximate camera-from-world pose. Mapping then starts from
+  // these cameras instead of from an initial image pair. Images that are not
+  // listed are registered incrementally. The result keeps the world frame and
+  // scale of the listed poses.
+  const char* initial_pose_path;
+  // Optional folder, created if needed, for the models placed so far. During
+  // mapping, a new sub-folder with a binary model is written after every
+  // snapshot_frames_freq registered frames (zero: every 10). Names sort by
+  // time. Every snapshot holds the whole model and none is deleted: the caller
+  // can delete older ones from the progress callback, which never runs while a
+  // snapshot is written. With initial_pose_path, snapshots are not yet in the
+  // world frame of the listed poses.
+  const char* snapshot_path;
+  int snapshot_frames_freq;
 } ColmapKitSparseReconstructionConfig;
 
 typedef struct ColmapKitSparseReconstructionResult {
@@ -175,6 +209,13 @@ typedef struct ColmapKitSparseReconstructionResult {
   double total_seconds;
   uint64_t peak_resident_memory_bytes;
   char metal_device_name[COLMAPKIT_METAL_DEVICE_NAME_CAPACITY];
+  // Sparse reconstruction ABI version 3.
+  // Image pairs with verified two-view geometry in the database.
+  uint64_t verified_image_pairs;
+  // Images that received a position from position_prior_path.
+  uint64_t imported_position_priors;
+  // Images whose pose in initial_pose_path started the reconstruction.
+  uint64_t seeded_images;
 } ColmapKitSparseReconstructionResult;
 
 typedef struct ColmapKitPointFilteringConfig {

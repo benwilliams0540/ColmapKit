@@ -40,8 +40,8 @@ endif()
 if(FETCH_POSELIB)
     include(FetchContent)
     FetchContent_Declare(poselib
-        URL https://github.com/PoseLib/PoseLib/archive/fa7280fee27f97aff31ae7f98bab7f583fac7d08.zip
-        URL_HASH SHA256=5408d4ae8ce367cb2f076bc6c5f0f6f78abd3573d2c015304b04e46f23455f5b
+        URL https://github.com/PoseLib/PoseLib/archive/1bb8881f08e68f0b3d9b2ecc411fc15e7766ef1b.zip
+        URL_HASH SHA256=ee46322581c7901fe24e91434eeec27163f820d481cba5faa43d37651fabc8e8
         ${_fetch_content_declare_args}
     )
     message(STATUS "Configuring PoseLib...")
@@ -57,24 +57,36 @@ endif()
 
 if(FETCH_FAISS)
     include(FetchContent)
+    # faiss always requires OpenMP. Only patch it where COLMAP is built without
+    # OpenMP, so that other builds need neither the patch nor Git.
+    set(_faiss_patch_args "")
+    if(NOT OPENMP_ENABLED)
+        if(NOT GIT_EXECUTABLE)
+            message(FATAL_ERROR "Git is required to build faiss without OpenMP")
+        endif()
+        set(_faiss_patch_args
+            PATCH_COMMAND
+                "${CMAKE_COMMAND}" -E env
+                "GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}"
+                "${GIT_EXECUTABLE}" apply
+                "${CMAKE_CURRENT_SOURCE_DIR}/faiss_optional_openmp.patch")
+    endif()
     FetchContent_Declare(faiss
-        URL https://github.com/facebookresearch/faiss/archive/refs/tags/v1.14.1.zip
-        URL_HASH SHA256=4b1ae7e7a0a46385b4084f0e3945623a15fcf99d793bf44d82aae8e24f11e5f5
-        PATCH_COMMAND
-            "${CMAKE_COMMAND}" -E env
-            "GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}"
-            "${GIT_EXECUTABLE}" apply
-            "${CMAKE_CURRENT_SOURCE_DIR}/faiss_optional_openmp.patch"
+        URL https://github.com/facebookresearch/faiss/archive/refs/tags/v1.16.1.zip
+        URL_HASH SHA256=2f103b0e3532097c8d2de134e782025cc57868415588a06dcbba438ba1af6e02
+        ${_faiss_patch_args}
         ${_fetch_content_declare_args}
     )
     message(STATUS "Configuring faiss...")
     # Use dynamic dispatch (dd) to automatically select the highest SIMD
     # instruction set supported by the target machine (e.g., AVX2, AVX512).
-    # Dynamic dispatch is not supported on MSVC (faiss v1.14.1).
-    if(NOT IS_MSVC)
-        set(FAISS_OPT_LEVEL dd)
-    endif()
+    # Supported on all platforms including MSVC since faiss v1.15
+    # (per-file /arch flags in the dd block of faiss/CMakeLists.txt).
+    set(FAISS_OPT_LEVEL dd)
     set(FAISS_ENABLE_GPU OFF)
+    # FAISS defaults its Metal GPU backend to ON on Apple Silicon. COLMAP only
+    # uses CPU indexes, and the backend would add frameworks and shaders.
+    set(FAISS_ENABLE_METAL OFF)
     set(FAISS_ENABLE_PYTHON OFF)
     set(FAISS_ENABLE_MKL OFF)
     set(FAISS_ENABLE_EXTRAS OFF)
@@ -83,6 +95,113 @@ if(FETCH_FAISS)
         "${CMAKE_CURRENT_SOURCE_DIR}/faiss_omp_stub")
     set(BUILD_TESTING OFF)
     FetchContent_MakeAvailable(faiss)
+    set(FAISS_SOURCE_DIR "${faiss_SOURCE_DIR}")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/patch_faiss.cmake")
+    unset(FAISS_SOURCE_DIR)
+    # faiss dynamic dispatch unconditionally compiles AVX512 sources, some of
+    # which need newer compilers than our minimum (GCC 10, used for CUDA builds
+    # on Ubuntu 22.04):
+    # - impl/scalar_quantizer/sq-avx512.cpp uses _mm256_loadu_epi8, which
+    #   requires GCC 11+. Without it, drop the AVX512, AVX512_VPOPCNT, and
+    #   AVX512_SPR dispatch levels and their sources so dispatch falls back to
+    #   AVX2.
+    # - impl/scalar_quantizer/sq-avx512-spr.cpp is compiled with the Sapphire
+    #   Rapids flag set, including -mavx512fp16, which requires GCC 12+
+    #   (Ubuntu 22.04 ships GCC 11). Without that flag, drop only the SPR
+    #   dispatch level and its sources, falling back to AVX512_VPOPCNT.
+    # Since faiss v1.16 (#5793), per-level SIMD .cpp files no longer carry
+    # whole-file #ifdef COMPILE_SIMD_* guards, so disabled sources must be
+    # removed from the faiss target's SOURCES property.
+    # MSVC needs no handling (/arch:AVX512 has no per-feature flags and its
+    # headers provide the intrinsics).
+    if(IS_X86 AND NOT WIN32 AND TARGET faiss AND FAISS_OPT_LEVEL STREQUAL "dd")
+        include(CheckCXXCompilerFlag)
+        include(CheckCXXSourceCompiles)
+        check_cxx_compiler_flag(
+            "-mavx512fp16" COLMAP_COMPILER_SUPPORTS_AVX512FP16)
+        set(CMAKE_REQUIRED_FLAGS
+            "-mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw")
+        check_cxx_source_compiles(
+            "#include <immintrin.h>
+             int main() {
+                 const unsigned char* ptr = 0;
+                 __m256i v = _mm256_loadu_epi8(ptr);
+                 (void)v;
+                 return 0;
+             }"
+            COLMAP_COMPILER_SUPPORTS_AVX512_LOADU_EPI8)
+        unset(CMAKE_REQUIRED_FLAGS)
+
+        set(_faiss_disabled_simd_levels "")
+        set(_faiss_disabled_simd_srcs "")
+        get_directory_property(
+            _faiss_avx512_src
+            DIRECTORY "${faiss_SOURCE_DIR}/faiss"
+            DEFINITION FAISS_SIMD_AVX512_SRC)
+        get_directory_property(
+            _faiss_avx512_vpopcnt_src
+            DIRECTORY "${faiss_SOURCE_DIR}/faiss"
+            DEFINITION FAISS_SIMD_AVX512_VPOPCNT_SRC)
+        get_directory_property(
+            _faiss_avx512_spr_src
+            DIRECTORY "${faiss_SOURCE_DIR}/faiss"
+            DEFINITION FAISS_SIMD_AVX512_SPR_SRC)
+
+        if(NOT COLMAP_COMPILER_SUPPORTS_AVX512_LOADU_EPI8)
+            message(
+                STATUS
+                "Compiler lacks _mm256_loadu_epi8, disabling faiss AVX512 dispatch"
+            )
+            list(
+                APPEND
+                _faiss_disabled_simd_levels
+                COMPILE_SIMD_AVX512
+                COMPILE_SIMD_AVX512_VPOPCNT
+                COMPILE_SIMD_AVX512_SPR)
+            list(
+                APPEND
+                _faiss_disabled_simd_srcs
+                ${_faiss_avx512_src}
+                ${_faiss_avx512_vpopcnt_src}
+                ${_faiss_avx512_spr_src})
+        elseif(NOT COLMAP_COMPILER_SUPPORTS_AVX512FP16)
+            message(
+                STATUS
+                "Compiler lacks -mavx512fp16, disabling faiss AVX512_SPR dispatch"
+            )
+            list(APPEND _faiss_disabled_simd_levels COMPILE_SIMD_AVX512_SPR)
+            list(APPEND _faiss_disabled_simd_srcs ${_faiss_avx512_spr_src})
+        endif()
+
+        if(_faiss_disabled_simd_levels)
+            get_target_property(_faiss_defs faiss COMPILE_DEFINITIONS)
+            if(_faiss_defs)
+                list(REMOVE_ITEM _faiss_defs ${_faiss_disabled_simd_levels})
+                set_target_properties(
+                    faiss PROPERTIES COMPILE_DEFINITIONS "${_faiss_defs}")
+            endif()
+        endif()
+
+        if(_faiss_disabled_simd_srcs)
+            get_target_property(_faiss_sources faiss SOURCES)
+            if(_faiss_sources)
+                foreach(_src IN LISTS _faiss_disabled_simd_srcs)
+                    list(REMOVE_ITEM _faiss_sources
+                         "${_src}"
+                         "${faiss_SOURCE_DIR}/faiss/${_src}")
+                endforeach()
+                set_target_properties(
+                    faiss PROPERTIES SOURCES "${_faiss_sources}")
+            endif()
+        endif()
+        unset(_faiss_avx512_src)
+        unset(_faiss_avx512_vpopcnt_src)
+        unset(_faiss_avx512_spr_src)
+        unset(_faiss_disabled_simd_levels)
+        unset(_faiss_disabled_simd_srcs)
+        unset(_faiss_defs)
+        unset(_faiss_sources)
+    endif()
     # Fix MSVC linker warning LNK4286: faiss headers use FAISS_API which
     # defaults to dllimport on Windows, but we build faiss as a static library.
     # Adding FAISS_MAIN_LIB as PUBLIC ensures consumers also get this defined.
@@ -148,7 +267,7 @@ if(CASPAR_ENABLED AND CUDA_ENABLED)
         set(_MSVC_COMPACT_HEADER "${CASPAR_GEN_DIR}/../../msvc_compact.h")
         set(_MSVC_CUDA_COMPACT_HEADER "${CASPAR_GEN_DIR}/../../msvc_cuda_compact.h")
         target_compile_options(caspar_lib_core PRIVATE
-            $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:/FI"${_MSVC_COMPACT_HEADER}">
+            $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:/FI${_MSVC_COMPACT_HEADER}>
             # Keep CUDA pre-includes minimal and use NVCC's native pre-include
             # option to avoid forcing C++ standard library headers into NVCC's
             # MSVC host pass.

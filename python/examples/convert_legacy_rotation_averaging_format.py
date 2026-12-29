@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
 """
 Convert legacy rotation averaging file formats to a COLMAP database.
 
@@ -12,7 +14,7 @@ After conversion, use the database with:
     colmap rotation_averager --database_path database.db --output_path output/
 
 Usage:
-    python legacy_rotation_averaging_io.py \
+    python convert_legacy_rotation_averaging_format.py \
         --relpose_path relative_poses.txt \
         --database_path database.db \
         [--gravity_path gravity_priors.txt]
@@ -177,7 +179,7 @@ def create_database_from_relative_poses(
         camera_id = image_id
 
         # Create camera with trivial rig (rig_id = camera_id)
-        camera = pycolmap.Camera.create(
+        camera = pycolmap.Camera.create_from_model_id(
             camera_id=camera_id,
             model=pycolmap.CameraModelId.SIMPLE_PINHOLE,
             focal_length=1.0,
@@ -236,7 +238,7 @@ def create_database_from_relative_poses(
     return image_name_to_id
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(
         description="Convert rotation averaging files to database format"
     )

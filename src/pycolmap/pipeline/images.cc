@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/controllers/image_reader.h"
 #include "colmap/controllers/undistorters.h"
-#include "colmap/exe/feature.h"
 #include "colmap/image/undistortion.h"
 #include "colmap/scene/camera.h"
 #include "colmap/scene/reconstruction.h"
@@ -33,7 +34,7 @@ void ImportImages(const std::filesystem::path& database_path,
   ImageReaderOptions options(options_);
   options.image_path = image_path;
   options.image_names = image_names;
-  UpdateImageReaderOptionsFromCameraMode(options, camera_mode);
+  options.camera_mode = camera_mode;
 
   auto database = Database::Open(database_path);
   ImageReader image_reader(options, database.get());
@@ -88,24 +89,28 @@ Camera InferCameraFromImage(const std::filesystem::path& image_path,
                                               options.camera_model,
                                               focal_length,
                                               bitmap.Width(),
-                                              bitmap.Height());
-  camera.has_prior_focal_length = maybe_focal_length.has_value();
+                                              bitmap.Height(),
+                                              maybe_focal_length.has_value()
+                                                  ? CameraSource::EXIF
+                                                  : CameraSource::GUESS);
   THROW_CHECK(camera.VerifyParams())
       << "Invalid camera params: " << camera.ParamsToString();
 
   return camera;
 }
 
-void UndistortImages(const std::filesystem::path& output_path,
-                     const std::filesystem::path& input_path,
-                     const std::filesystem::path& image_path,
-                     const std::vector<std::string>& image_names,
-                     const std::string& output_type,
-                     const FileCopyType copy_type,
-                     const int num_patch_match_src_images,
-                     const UndistortCameraOptions& undistort_camera_options,
-                     int jpeg_quality,
-                     int num_threads) {
+void UndistortImages(
+    const std::filesystem::path& output_path,
+    const std::filesystem::path& input_path,
+    const std::filesystem::path& image_path,
+    const std::vector<std::string>& image_names,
+    const std::string& output_type,
+    const FileCopyType copy_type,
+    const int num_patch_match_src_images,
+    const UndistortCameraOptions& undistort_camera_options,
+    int jpeg_quality,
+    int num_threads,
+    const std::shared_ptr<CancellationToken>& cancellation_token) {
   THROW_CHECK_DIR_EXISTS(image_path);
   CreateDirIfNotExists(output_path);
 
@@ -123,6 +128,7 @@ void UndistortImages(const std::filesystem::path& output_path,
                             reconstruction.NumImages(),
                             reconstruction.NumPoints3D());
 
+  PyInterruptChecker interrupt_checker(cancellation_token);
   std::unique_ptr<BaseController> undistorter;
   if (output_type == "COLMAP") {
     COLMAPUndistorter::Options options;
@@ -171,7 +177,9 @@ void UndistortImages(const std::filesystem::path& output_path,
   }
 
   py::gil_scoped_release release;
+  undistorter->SetCheckIfStoppedFunc(interrupt_checker.Callback());
   undistorter->Run();
+  interrupt_checker.CheckAndThrow();
 }
 
 void BindImages(py::module& m) {
@@ -179,7 +187,10 @@ void BindImages(py::module& m) {
                           .value("AUTO", CameraMode::AUTO)
                           .value("SINGLE", CameraMode::SINGLE)
                           .value("PER_FOLDER", CameraMode::PER_FOLDER)
-                          .value("PER_IMAGE", CameraMode::PER_IMAGE);
+                          .value("PER_IMAGE", CameraMode::PER_IMAGE)
+                          .value("PER_RESOLUTION", CameraMode::PER_RESOLUTION)
+                          .value("PER_FOLDER_AND_RESOLUTION",
+                                 CameraMode::PER_FOLDER_AND_RESOLUTION);
   AddStringToEnumConstructor(PyCameraMode);
 
   using IROpts = ImageReaderOptions;
@@ -262,5 +273,6 @@ void BindImages(py::module& m) {
                   "UndistortCameraOptions()"),
         "jpeg_quality"_a = -1,
         "num_threads"_a = -1,
+        "cancellation_token"_a = py::none(),
         "Undistort images");
 }

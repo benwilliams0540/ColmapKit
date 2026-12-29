@@ -412,7 +412,7 @@ colmap::Camera MakeCamera(const ColmapKitFrameMetadataV1& metadata,
   camera.height = metadata.encoded_height;
   camera.params.assign(metadata.camera_params,
                        metadata.camera_params + metadata.num_camera_params);
-  camera.has_prior_focal_length = true;
+  camera.source = colmap::CameraSource::USER;
   if (!camera.VerifyParams()) {
     throw std::invalid_argument("Sealed camera parameters are invalid.");
   }

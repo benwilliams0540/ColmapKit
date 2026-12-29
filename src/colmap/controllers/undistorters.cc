@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/controllers/undistorters.h"
 
@@ -36,7 +9,6 @@
 #include "colmap/util/threading.h"
 
 #include <fstream>
-#include <locale>
 #include <thread>
 
 namespace colmap {
@@ -72,7 +44,7 @@ void WriteProjectionMatrix(const std::filesystem::path& path,
 
   std::ofstream file(path, std::ios::trunc);
   THROW_CHECK_FILE_OPEN(file, path);
-  file.imbue(std::locale::classic());
+  SetFullPrecTextStream(file);
 
   Eigen::Matrix3d calib_matrix = Eigen::Matrix3d::Identity();
   calib_matrix(0, 0) = camera.FocalLengthX();
@@ -129,20 +101,20 @@ void WriteCOLMAPCommands(const bool geometric,
     *file << indent << "  --input_type photometric \\\n";
   }
   *file << indent << "  --output_path "
-        << workspace_path / (output_prefix + "fused.ply") << " \\\n";
+        << workspace_path / (output_prefix + "fused.ply") << '\n';
 
   *file << indent << "$COLMAP_EXE_PATH/colmap poisson_mesher \\\n";
   *file << indent << "  --input_path "
         << workspace_path / (output_prefix + "fused.ply") << " \\\n";
   *file << indent << "  --output_path "
-        << workspace_path / (output_prefix + "meshed-poisson.ply") << " \\\n";
+        << workspace_path / (output_prefix + "meshed-poisson.ply") << '\n';
 
   *file << indent << "$COLMAP_EXE_PATH/colmap delaunay_mesher \\\n";
   *file << indent << "  --input_path " << workspace_path / output_prefix
         << " \\\n";
   *file << indent << "  --input_type dense \\\n";
   *file << indent << "  --output_path "
-        << workspace_path / (output_prefix + "meshed-delaunay.ply") << " \\\n";
+        << workspace_path / (output_prefix + "meshed-delaunay.ply") << '\n';
 }
 
 }  // namespace
@@ -198,8 +170,11 @@ void COLMAPUndistorter::Run() {
   // when writing the MVS config files
   std::vector<std::string> image_names;
   image_names.reserve(num_images);
+  bool stopped = false;
   for (size_t i = 0; i < futures.size(); ++i) {
     if (CheckIfStopped()) {
+      thread_pool.Stop();
+      stopped = true;
       break;
     }
 
@@ -209,6 +184,12 @@ void COLMAPUndistorter::Run() {
     if (futures[i].get()) {
       image_names.push_back(reconstruction_.Image(image_ids[i]).Name());
     }
+  }
+  if (stopped) {
+    LOG(WARNING) << "Stopped image undistortion before writing the sparse "
+                    "model and stereo configuration files.";
+    run_timer.PrintMinutes();
+    return;
   }
 
   LOG(INFO) << "Writing reconstruction...";
@@ -234,27 +215,19 @@ bool COLMAPUndistorter::Undistort(const image_t image_id) const {
   const auto input_image_path = image_path_ / image.Name();
   const auto output_image_path = output_path_ / "images" / image.Name();
 
-  // Non-perspective cameras (e.g. EQUIRECTANGULAR) have no pinhole image plane
-  // to undistort to. Without a size limit they are copied through unchanged
-  // (they cannot be rescaled to a pinhole image for MVS); with a max_image_size
-  // they still go through UndistortImage below, which resizes them to a smaller
-  // image of the same model.
-  if (!camera.IsPerspective() && camera_options_.max_image_size < 0 &&
+  // Copy through images that need no undistortion (see IsUndistortionNoOp).
+  // With a max_image_size or target camera, they still go through
+  // UndistortImage below.
+  if (IsUndistortionNoOp(camera_options_, camera) &&
       ExistsFile(input_image_path)) {
-    LOG(WARNING) << "Cannot undistort image " << image.Name()
-                 << " with non-perspective camera model " << camera.ModelName()
-                 << "; copying the original image.";
-    FileCopy(input_image_path, output_image_path, options_.copy_type);
-    return true;
-  }
-
-  // Already-undistorted perspective images are copied through only when no
-  // rescaling is requested; with a max_image_size they still go through
-  // UndistortImage below so the size limit is applied.
-  if (camera.IsUndistorted() && camera_options_.max_image_size < 0 &&
-      ExistsFile(input_image_path)) {
-    LOG(INFO) << "Copying already undistorted image to location: "
-              << output_image_path;
+    if (camera.IsSpherical()) {
+      LOG(WARNING) << "Cannot undistort image " << image.Name()
+                   << " with spherical camera model " << camera.ModelName()
+                   << "; copying the original image.";
+    } else {
+      LOG(INFO) << "Copying already undistorted image to location: "
+                << output_image_path;
+    }
     FileCopy(input_image_path, output_image_path, options_.copy_type);
     return true;
   }
@@ -284,6 +257,7 @@ void COLMAPUndistorter::WritePatchMatchConfig(
   const auto path = output_path_ / "stereo" / "patch-match.cfg";
   std::ofstream file(path, std::ios::trunc);
   THROW_CHECK_FILE_OPEN(file, path);
+  SetFullPrecTextStream(file);
   for (const auto& image_name : image_names) {
     file << image_name << '\n';
 
@@ -345,19 +319,24 @@ void PMVSUndistorter::Run() {
         thread_pool.AddTask(&PMVSUndistorter::Undistort, this, i));
   }
 
+  bool stopped = false;
   for (size_t i = 0; i < futures.size(); ++i) {
     if (CheckIfStopped()) {
       thread_pool.Stop();
-      LOG(WARNING) << "Stopped the undistortion process. Image point "
-                      "locations and camera parameters for not yet processed "
-                      "images in the Bundler output file is probably wrong.";
+      stopped = true;
       break;
     }
 
     LOG(INFO) << StringPrintf(
         "Undistorting image [%d/%d]", i + 1, futures.size());
 
-    futures[i].get();
+    (void)futures[i].get();
+  }
+  if (stopped) {
+    LOG(WARNING) << "Stopped image undistortion before writing the bundle and "
+                    "configuration files.";
+    run_timer.PrintMinutes();
+    return;
   }
 
   LOG(INFO) << "Writing bundle file...";
@@ -421,14 +400,22 @@ void PMVSUndistorter::WriteVisibilityData() const {
   const auto path = output_path_ / "pmvs" / "vis.dat";
   std::ofstream file(path, std::ios::trunc);
   THROW_CHECK_FILE_OPEN(file, path);
+  SetFullPrecTextStream(file);
 
   file << "VISDATA\n";
   file << reconstruction_.NumRegImages() << '\n';
 
+  const auto image_ids = reconstruction_.RegImageIds();
+  FlatHashMap<image_t, size_t> image_id_to_idx;
+  image_id_to_idx.reserve(image_ids.size());
+  for (size_t i = 0; i < image_ids.size(); ++i) {
+    image_id_to_idx.emplace(image_ids[i], i);
+  }
+
   size_t image_idx = 0;
-  for (const image_t image_id : reconstruction_.RegImageIds()) {
+  for (const image_t image_id : image_ids) {
     const Image& image = reconstruction_.Image(image_id);
-    FlatHashSet<image_t> visible_image_ids;
+    FlatHashSet<size_t> visible_image_idxs;
     for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
          ++point2D_idx) {
       const Point2D& point2D = image.Point2D(point2D_idx);
@@ -436,19 +423,20 @@ void PMVSUndistorter::WriteVisibilityData() const {
         const Point3D& point3D = reconstruction_.Point3D(point2D.point3D_id);
         for (const TrackElement& track_el : point3D.track.Elements()) {
           if (track_el.image_id != image_id) {
-            visible_image_ids.insert(track_el.image_id);
+            visible_image_idxs.insert(image_id_to_idx.at(track_el.image_id));
           }
         }
       }
     }
 
-    std::vector<image_t> sorted_visible_image_ids(visible_image_ids.begin(),
-                                                  visible_image_ids.end());
-    std::sort(sorted_visible_image_ids.begin(), sorted_visible_image_ids.end());
+    std::vector<size_t> sorted_visible_image_idxs(visible_image_idxs.begin(),
+                                                  visible_image_idxs.end());
+    std::sort(sorted_visible_image_idxs.begin(),
+              sorted_visible_image_idxs.end());
 
-    file << image_idx++ << " " << visible_image_ids.size();
-    for (const image_t visible_image_id : sorted_visible_image_ids) {
-      file << " " << visible_image_id;
+    file << image_idx++ << " " << visible_image_idxs.size();
+    for (const size_t visible_image_idx : sorted_visible_image_idxs) {
+      file << " " << visible_image_idx;
     }
     file << '\n';
   }
@@ -530,6 +518,7 @@ void PMVSUndistorter::WriteOptionFile() const {
   const auto path = output_path_ / "pmvs" / "option-all";
   std::ofstream file(path, std::ios::trunc);
   THROW_CHECK_FILE_OPEN(file, path);
+  SetFullPrecTextStream(file);
 
   file << "# Generated by COLMAP - all images, no clustering.\n";
 
@@ -586,13 +575,14 @@ void CMPMVSUndistorter::Run() {
 
   for (size_t i = 0; i < futures.size(); ++i) {
     if (CheckIfStopped()) {
+      thread_pool.Stop();
       break;
     }
 
     LOG(INFO) << StringPrintf(
         "Undistorting image [%d/%d]", i + 1, futures.size());
 
-    futures[i].get();
+    (void)futures[i].get();
   }
 
   run_timer.PrintMinutes();
@@ -650,6 +640,10 @@ void StandaloneImageUndistorter::Run() {
   run_timer.Start();
 
   CreateDirIfNotExists(output_path_);
+  for (const auto& [image_name, camera] : options_.image_names_and_cameras) {
+    CreateDirIfNotExists((output_path_ / image_name).parent_path(),
+                         /*recursive=*/true);
+  }
 
   ThreadPool thread_pool(options_.num_threads);
   std::vector<std::shared_future<bool>> futures;
@@ -662,13 +656,14 @@ void StandaloneImageUndistorter::Run() {
 
   for (size_t i = 0; i < futures.size(); ++i) {
     if (CheckIfStopped()) {
+      thread_pool.Stop();
       break;
     }
 
     LOG(INFO) << StringPrintf(
         "Undistorting image [%d/%d]", i + 1, futures.size());
 
-    futures[i].get();
+    (void)futures[i].get();
   }
 
   run_timer.PrintMinutes();
@@ -682,8 +677,8 @@ bool StandaloneImageUndistorter::Undistort(const size_t image_idx) const {
   const auto input_image_path = image_path_ / image_name;
 
   // Check if the image is already undistorted and copy from source if no
-  // scaling is needed
-  if (camera.IsUndistorted() && camera_options_.max_image_size < 0 &&
+  // scaling or target camera (only for perspective cameras) is needed
+  if (IsUndistortionNoOp(camera_options_, camera) &&
       ExistsFile(input_image_path)) {
     FileCopy(input_image_path, output_image_path, options_.copy_type);
     return true;
@@ -742,6 +737,7 @@ void StereoImageRectifier::Run() {
 
   for (size_t i = 0; i < futures.size(); ++i) {
     if (CheckIfStopped()) {
+      thread_pool.Stop();
       break;
     }
 
@@ -815,7 +811,7 @@ void StereoImageRectifier::Rectify(const image_t image_id1,
   const auto Q_path = output_path_ / stereo_pair_name / "Q.txt";
   std::ofstream Q_file(Q_path, std::ios::trunc);
   THROW_CHECK_FILE_OPEN(Q_file, Q_path);
-  Q_file.imbue(std::locale::classic());
+  SetFullPrecTextStream(Q_file);
   WriteMatrix(Q, &Q_file);
 }
 

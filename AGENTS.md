@@ -1,5 +1,8 @@
 # AGENTS.md — COLMAP Guide
 
+If an optional `AGENTS.override.md` exists alongside this file, read it and follow it; its instructions take precedence over this file.
+When asked to review code, commits, branches, or pull requests, read and follow `.agents/skills/colmap-review/SKILL.md`.
+
 ## Project Overview
 
 COLMAP is a general-purpose Structure-from-Motion (SfM) and Multi-View Stereo (MVS) pipeline that reconstructs 3D models from 2D image collections. Written in C++17 with optional CUDA support. Single binary (colmap) with many subcommands, a Qt GUI, and Python bindings (pycolmap).
@@ -21,6 +24,7 @@ COLMAP is a general-purpose Structure-from-Motion (SfM) and Multi-View Stereo (M
 | docker/ | Dockerfile + build/run scripts |
 | scripts/format/ | c++.sh (clang-format), python.sh (ruff) |
 | benchmark/ | Reconstruction + runtime benchmarks |
+| .agents/skills/ | Agent skills (e.g., colmap-review/SKILL.md for code review) |
 | .github/workflows/ | CI: Ubuntu, macOS, Windows, Docker, pycolmap |
 | vcpkg.json | vcpkg manifest (Windows/macOS deps) |
 | pyproject.toml | Python build config (scikit-build-core, cibuildwheel) |
@@ -35,7 +39,9 @@ COLMAP is a general-purpose Structure-from-Motion (SfM) and Multi-View Stereo (M
 | math/ | Random, polynomials, graph algorithms (cuts, union-find, spanning trees) |
 | geometry/ | Rigid3d, Sim3d, essential/homography matrices, triangulation, GPS |
 | sensor/ | Camera distortion models, Bitmap (image I/O), Rig, sensor specs DB |
-| feature/ | SIFT (CPU/GPU), ALIKED (ONNX), LightGlue, descriptor indexing (FAISS) |
+| feature/ | SIFT (CPU/GPU), ALIKED, LoMa, LightGlue, FlexGlue (ONNX), descriptor indexing (FAISS) |
+| calibration/ | Learned single-view camera calibration (AnyCalib via ONNX) and ray fitting |
+| inertial/ | IMU preintegration and visual-inertial Ceres cost functions |
 | optim/ | RANSAC, LO-RANSAC, SPRT, samplers, support measurers |
 | scene/ | Camera, Image, Frame, Point2D/3D, Track, Reconstruction, Database (SQLite), CorrespondenceGraph |
 | estimators/ | Bundle adjustment (Ceres), absolute/relative pose, two-view geometry, triangulation, alignment |
@@ -161,7 +167,7 @@ pytest                             # All Python tests (config in pyproject.toml)
 ### Index and Identifier Types (util/types.h)
 
 - Generic indexes: int, size_t
-- Special identifiers: camera_t, image_t, image_pair_t, frame_t, rig_t, point2D_t, point3D_t, sensor_t, data_t, pose_prior_t
+- Special identifiers: camera_t, imu_t, image_t, image_pair_t, frame_t, rig_t, point2D_t, point3D_t, sensor_t, data_t, pose_prior_t, timestamp_t
 
 ### Hash containers (util/hash_containers.h)
 
@@ -176,6 +182,11 @@ Use the `colmap::{Flat,Node}Hash{Map,Set}` aliases, not `std::unordered_map/set`
 Custom keys reuse the `std::hash` specializations / `PairHash` in `util/types.h`.
 Keep `std::map`/`std::set` only when sorted iteration is required (deterministic
 output, Ceres block order, `lower_bound`).
+
+### License Headers
+
+Start every new source file with a one-line SPDX header, e.g.
+`// SPDX-License-Identifier: BSD-3-Clause`.
 
 ### Formatting
 
@@ -205,8 +216,10 @@ scripts/format/python.sh
 
 | Library | Role | Gate |
 |---------|------|------|
-| CUDA | GPU PatchMatch, SiftGPU, Ceres GPU BA | CUDA_ENABLED |
-| ONNX Runtime | ALIKED, LightGlue neural features | ONNX_ENABLED |
+| CUDA | GPU PatchMatch, SiftGPU, Ceres/Caspar GPU BA | CUDA_ENABLED |
+| HIP / ROCm | AMD GPU PatchMatch and SiftGPU | HIP_ENABLED |
+| Caspar | Experimental GPU-accelerated bundle adjustment (requires CUDA) | CASPAR_ENABLED |
+| ONNX Runtime | ALIKED, LoMa, LightGlue, FlexGlue, AnyCalib neural models | ONNX_ENABLED |
 | Qt5/6 | GUI | GUI_ENABLED |
 | OpenGL/GLEW | 3D visualization, SiftGPU | OPENGL_ENABLED |
 | CGAL | Delaunay meshing | CGAL_ENABLED |

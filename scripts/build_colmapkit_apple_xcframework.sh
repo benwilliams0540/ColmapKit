@@ -93,6 +93,14 @@ fi
 
 mkdir -p "$BUILD_ROOT" "$DIST_ROOT" "$AUDIT_ROOT" "$VCPKG_REGISTRIES_CACHE" "$VCPKG_BINARY_CACHE"
 
+# Assertions and log lines name their source file. Leave out the folders of the
+# machine that builds this; the vcpkg triplets do the same for the dependencies.
+# The longest match has to come last.
+PREFIX_MAP_FLAGS="-ffile-prefix-map=$ROOT_DIR/= -ffile-prefix-map=$BUILD_ROOT/="
+export CFLAGS="${CFLAGS:-} $PREFIX_MAP_FLAGS"
+export CXXFLAGS="${CXXFLAGS:-} $PREFIX_MAP_FLAGS"
+export OBJCXXFLAGS="${OBJCXXFLAGS:-} $PREFIX_MAP_FLAGS"
+
 if [[ "$COLMAPKIT_BUILD_MACOS" == "ON" ]]; then
   if [[ "$COLMAPKIT_BUILD_LIBOMP" == "ON" || ! -f "$LIBOMP_ROOT/lib/libomp.dylib" ]]; then
     env \
@@ -178,7 +186,7 @@ add_notice_input() {
     "$path" >> "$NOTICE_INPUTS_RAW"
 }
 
-add_notice_input "COLMAP/COPYING.txt" "$ROOT_DIR/COPYING.txt"
+add_notice_input "COLMAP/LICENSE" "$ROOT_DIR/LICENSE"
 while IFS= read -r license_path; do
   add_notice_input \
     "COLMAP/${license_path#"$ROOT_DIR/"}" \
@@ -297,6 +305,24 @@ xcodebuild -create-xcframework \
   -framework "$IOS_SIMULATOR_FRAMEWORK" \
   -output "$XCFRAMEWORK_PATH"
 
+# The linker adds search paths into the build folder, and OpenSSL stores the
+# folder it was installed in. Neither exists on another machine. The stored
+# folder keeps its length because the text around it can't move.
+remove_build_paths() {
+  local binary="$1" search_path
+  while IFS= read -r search_path; do
+    install_name_tool -delete_rpath "$search_path" "$binary"
+  done < <(otool -l "$binary" | sed -n "s#^ *path \($BUILD_ROOT/.*\) (offset .*#\1#p")
+  LC_ALL=C BUILD_ROOT="$BUILD_ROOT" perl -0777 -pi -e '
+    my $folder = $ENV{BUILD_ROOT};
+    my $neutral = substr("/nonexistent" . "/" x length($folder), 0, length($folder));
+    s/\Q$folder\E(?=\/)/$neutral/g;
+  ' "$binary"
+}
+while IFS= read -r binary; do
+  remove_build_paths "$binary"
+done < <(find "$XCFRAMEWORK_PATH" -type f \( -name ColmapKit -o -name '*.dylib' \))
+
 find "$XCFRAMEWORK_PATH" -type f -name '*.dylib' -exec codesign --force --sign - {} \;
 find "$XCFRAMEWORK_PATH" -type d -name 'ColmapKit.framework' -exec codesign --force --deep --sign - {} \;
 codesign --force --sign - "$XCFRAMEWORK_PATH"
@@ -334,8 +360,8 @@ audit_framework() {
 
   local metallib
   metallib="$(find "$framework" -type f -name sift.metallib -print -quit)"
-  if [[ "$SIFT_METAL_ENABLED" == "ON" && -z "$metallib" ]]; then
-    echo "error: $label is missing the packaged SiftMetal library." >&2
+  if [[ -n "$metallib" ]]; then
+    echo "error: $label unexpectedly contains a sidecar sift.metallib (SiftMetal shaders are embedded offline)." >&2
     exit 1
   fi
 
@@ -347,10 +373,6 @@ audit_framework() {
   fi
   if ! cmp -s "$NOTICE_PATH" "$notices"; then
     echo "error: $label contains a noncanonical third-party notice." >&2
-    exit 1
-  fi
-  if [[ "$SIFT_METAL_ENABLED" != "ON" && -n "$metallib" ]]; then
-    echo "error: $label unexpectedly contains a SiftMetal library." >&2
     exit 1
   fi
 
@@ -370,10 +392,9 @@ audit_framework() {
     printf '\n## codesign\n'
     codesign --display --verbose=4 "$framework"
     codesign --verify --deep --strict --verbose=2 "$framework"
-    if [[ -n "$metallib" ]]; then
+    if [[ "$SIFT_METAL_ENABLED" == "ON" ]]; then
       printf '\n## SiftMetal library\n'
-      file "$metallib"
-      shasum -a 256 "$metallib"
+      printf 'embedded offline in binary (no sidecar sift.metallib)\n'
     fi
     printf '\n## license notices\n'
     shasum -a 256 "$notices"
@@ -397,6 +418,14 @@ audit_framework() {
     echo "error: $label contains a macOS-only dependency." >&2
     exit 1
   fi
+
+  local build_folder
+  for build_folder in "$ROOT_DIR" "$BUILD_ROOT" "$COLMAPKIT_VCPKG_ROOT" "$HOME"; do
+    if [[ -n "$build_folder" ]] && LC_ALL=C grep -Fqr "$build_folder/" "$framework"; then
+      echo "error: $label contains paths of the machine that built it, from $build_folder." >&2
+      exit 1
+    fi
+  done
 
   xcrun nm -gU "$binary" | awk '$3 ~ /^_ColmapKit/ { print $3 }' | sort > "$AUDIT_ROOT/$label-symbols.txt"
   local entry_point

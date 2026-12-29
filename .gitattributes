@@ -1,3 +1,5 @@
 dist/colmapkit/ColmapKit.xcframework/** filter=lfs diff=lfs merge=lfs -text
 cmake/vcpkg-ports/gklib/*.patch whitespace=-blank-at-eol
 cmake/vcpkg-ports/opencolorio/*.diff whitespace=-blank-at-eol
+# Applied with "git apply" to sources with LF endings, also on Windows.
+src/thirdparty/*.patch text eol=lf

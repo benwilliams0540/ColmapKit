@@ -1,34 +1,6 @@
-# Copyright (c), ETH Zurich and UNC Chapel Hill.
-# All rights reserved.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions are met:
-#
-#     * Redistributions of source code must retain the above copyright
-#       notice, this list of conditions and the following disclaimer.
-#
-#     * Redistributions in binary form must reproduce the above copyright
-#       notice, this list of conditions and the following disclaimer in the
-#       documentation and/or other materials provided with the distribution.
-#
-#     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-#       its contributors may be used to endorse or promote products derived
-#       from this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-# ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-# LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-# POSSIBILITY OF SUCH DAMAGE.
+# SPDX-License-Identifier: BSD-3-Clause
 
-
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.21)
 
 ################################################################################
 # Options
@@ -46,12 +18,6 @@ if(CUDA_ENABLED AND HIP_ENABLED)
     message(FATAL_ERROR "CUDA and HIP cannot be enabled at the same time")
 endif()
 
-# enable_language(HIP) and set_source_files_properties(LANGUAGE HIP) require
-# CMake 3.21+. Bump the minimum only when HIP is requested so CUDA-only and
-# CPU-only builds continue to work on older CMake versions.
-if(HIP_ENABLED)
-    cmake_minimum_required(VERSION 3.21)
-endif()
 option(ONNX_ENABLED "Whether to enable ONNX, if available" ON)
 option(GUI_ENABLED "Whether to enable the graphical UI" ON)
 option(MVS_ENABLED "Whether to enable the Multi-View Stereo module" ON)
@@ -72,28 +38,18 @@ option(BENCHMARK_ENABLED "Whether to enable runtime benchmarking support" OFF)
 option(FETCH_POSELIB "Whether to consume PoseLib using FetchContent or find_package" ON)
 option(FETCH_FAISS "Whether to consume faiss using FetchContent or find_package" ON)
 option(FETCH_ONNX "Whether to consume ONNX using FetchContent or find_package" ON)
+# Unlike the FETCH_* options above, this one is only a fallback: a system Boost
+# that is new enough is always preferred and nothing is downloaded then.
+option(FETCH_BOOST "Whether to fall back to building a pinned Boost using FetchContent if no system Boost of the required version is found" ON)
 option(BUILD_SHARED_LIBS "Whether to build shared libraries (faster linktime, slower runtime)" OFF)
 option(ALL_SOURCE_TARGET "Whether to create a target for all source files (for Visual Studio / XCode development)" OFF)
 option(COLMAPKIT_FRAMEWORK_ENABLED "Whether to build the Apple ColmapKit.framework target" OFF)
+# COLMAPKIT_ENABLED is declared after project(), as its default depends on the
+# target platform.
 
 # Experimental
 option(CASPAR_ENABLED "Whether to enable CASPAR-accelerated bundle adjustment" OFF)
 option(CASPAR_USE_DOUBLE "Use double precision in Caspar solver" OFF)
-
-# Hash map backend used by the performance-critical scene/SfM containers (see
-# src/colmap/util/hash_containers.h). One of: STD, BOOST, or empty for auto.
-# Auto selects BOOST (faster boost::unordered_flat/node maps) when the available
-# Boost is new enough (>= 1.84, for boost::unordered_node_map) and STD otherwise.
-set(COLMAP_HASH_MAP_BACKEND "" CACHE STRING
-    "Hash map backend for scene/SfM containers: STD, BOOST, or empty for auto")
-set_property(CACHE COLMAP_HASH_MAP_BACKEND PROPERTY STRINGS "" STD BOOST)
-
-if(CASPAR_ENABLED)
-    add_compile_definitions(CASPAR_ENABLED)
-    if(CASPAR_USE_DOUBLE)
-        add_compile_definitions(CASPAR_USE_DOUBLE)
-    endif()
-endif()
 
 # Disables default features, as we specify each required feature manually below.
 list(APPEND VCPKG_MANIFEST_FEATURES "core")
@@ -129,7 +85,19 @@ else()
     project(COLMAP LANGUAGES C CXX)
 endif()
 
-set(COLMAP_VERSION "4.2.0.dev0")
+# ColmapKit is the C API behind the Apple frameworks. It needs libjpeg, which
+# COLMAP itself does not, so other platforms only build it on request.
+if(APPLE)
+    set(COLMAPKIT_ENABLED_DEFAULT ON)
+else()
+    set(COLMAPKIT_ENABLED_DEFAULT OFF)
+endif()
+option(COLMAPKIT_ENABLED "Whether to build the ColmapKit C API" ${COLMAPKIT_ENABLED_DEFAULT})
+if(COLMAPKIT_FRAMEWORK_ENABLED AND NOT COLMAPKIT_ENABLED)
+    message(FATAL_ERROR "COLMAPKIT_FRAMEWORK_ENABLED requires COLMAPKIT_ENABLED")
+endif()
+
+set(COLMAP_VERSION "4.3.0.dev0")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -159,17 +127,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeHelper.cmake NO_POLICY_SCOPE)
 # COLMAP's static libraries.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-################################################################################
-# Dependency configuration
-################################################################################
-
-set(COLMAP_FIND_QUIETLY FALSE)
-include(cmake/FindDependencies.cmake)
-
-################################################################################
-# Compiler specific configuration
-################################################################################
-
+# The build type has to be settled before the dependencies are configured. The
+# ones built as subprojects install per-configuration export files, and a
+# subproject configured with an empty CMAKE_BUILD_TYPE installs none, leaving
+# its imported targets without an IMPORTED_LOCATION for consumers.
 if(CMAKE_BUILD_TYPE)
     message(STATUS "Build type specified as ${CMAKE_BUILD_TYPE}")
 else()
@@ -177,6 +138,82 @@ else()
     set(CMAKE_BUILD_TYPE Release)
     set(IS_DEBUG OFF)
 endif()
+
+################################################################################
+# Dependency configuration
+################################################################################
+
+# Enable C/CXX compiler caching before FetchContent dependencies (e.g., Boost)
+# are configured so their targets inherit the compiler launcher.
+if(CCACHE_ENABLED)
+    find_program(CCACHE ccache)
+    if(CCACHE)
+        message(STATUS "Enabling ccache support")
+        set(CMAKE_C_COMPILER_LAUNCHER ${CCACHE})
+        set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE})
+    else()
+        message(STATUS "Disabling ccache support")
+    endif()
+else()
+    message(STATUS "Disabling ccache support")
+endif()
+
+# Enable sanitizer flags before FetchContent dependencies (e.g., Boost,
+# Abseil/Protobuf) so their ABI and ASan container-overflow annotations match
+# COLMAP targets.
+if(ASAN_ENABLED)
+    message(STATUS "Enabling ASan support")
+    if(IS_CLANG OR IS_GNU)
+        add_compile_options(-fsanitize=address -fno-omit-frame-pointer -fsanitize-address-use-after-scope)
+        add_link_options(-fsanitize=address)
+    else()
+        message(FATAL_ERROR "Unsupported compiler for ASan mode")
+    endif()
+endif()
+
+if(TSAN_ENABLED)
+    message(STATUS "Enabling TSan support")
+    if(IS_CLANG OR IS_GNU)
+        add_compile_options(-fsanitize=thread)
+        add_link_options(-fsanitize=thread)
+    else()
+        message(FATAL_ERROR "Unsupported compiler for TSan mode")
+    endif()
+endif()
+
+if(UBSAN_ENABLED)
+    message(STATUS "Enabling UBsan support")
+    if(IS_CLANG OR IS_GNU)
+        add_compile_options(-fsanitize=undefined)
+        add_link_options(-fsanitize=undefined)
+    else()
+        message(FATAL_ERROR "Unsupported compiler for UBsan mode")
+    endif()
+endif()
+
+set(COLMAP_FIND_QUIETLY FALSE)
+include(cmake/FindDependencies.cmake)
+
+set(CASPAR_CONFIG_ENABLED_DEFINE "/* #undef CASPAR_ENABLED */")
+set(CASPAR_CONFIG_USE_DOUBLE_DEFINE "/* #undef CASPAR_USE_DOUBLE */")
+if(CASPAR_ENABLED AND CUDA_ENABLED)
+    list(APPEND COLMAP_COMPILE_DEFINITIONS CASPAR_ENABLED)
+    set(CASPAR_CONFIG_ENABLED_DEFINE "#define CASPAR_ENABLED 1")
+    if(CASPAR_USE_DOUBLE)
+        list(APPEND COLMAP_COMPILE_DEFINITIONS CASPAR_USE_DOUBLE)
+        set(CASPAR_CONFIG_USE_DOUBLE_DEFINE "#define CASPAR_USE_DOUBLE 1")
+    endif()
+endif()
+
+configure_file(
+    src/colmap/util/caspar_config.h.in
+    include/colmap/util/caspar_config.h
+    @ONLY)
+include_directories("${CMAKE_CURRENT_BINARY_DIR}/include")
+
+################################################################################
+# Compiler specific configuration
+################################################################################
 
 if("${CMAKE_BUILD_TYPE}" STREQUAL "ClangTidy")
     find_program(CLANG_TIDY_EXE NAMES clang-tidy)
@@ -202,12 +239,6 @@ if(IS_MSVC)
     if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug" OR "${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /bigobj")
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /bigobj")
-    endif()
-endif()
-
-if(IS_GNU)
-    if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 4.9)
-        message(FATAL_ERROR "GCC version 4.8 or older not supported")
     endif()
 endif()
 
@@ -239,55 +270,15 @@ endif()
 
 if(IPO_ENABLED AND NOT IS_DEBUG AND NOT IS_GNU)
     message(STATUS "Enabling interprocedural optimization")
+    set(COLMAP_INTERPROCEDURAL_OPTIMIZATION TRUE)
     set_property(DIRECTORY PROPERTY INTERPROCEDURAL_OPTIMIZATION 1)
 else()
     message(STATUS "Disabling interprocedural optimization")
+    set(COLMAP_INTERPROCEDURAL_OPTIMIZATION FALSE)
 endif()
 
-if(ASAN_ENABLED)
-    message(STATUS "Enabling ASan support")
-    if(IS_CLANG OR IS_GNU)
-        add_compile_options(-fsanitize=address -fno-omit-frame-pointer -fsanitize-address-use-after-scope)
-        add_link_options(-fsanitize=address)
-    else()
-        message(FATAL_ERROR "Unsupported compiler for ASan mode")
-    endif()
-endif()
-
-if(TSAN_ENABLED)
-    message(STATUS "Enabling TSan support")
-    if(IS_CLANG OR IS_GNU)
-        add_compile_options(-fsanitize=thread)
-        add_link_options(-fsanitize=thread)
-    else()
-        message(FATAL_ERROR "Unsupported compiler for TSan mode")
-    endif()
-endif()
-
-if(UBSAN_ENABLED)
-    message(STATUS "Enabling UBsan support")
-    if(IS_CLANG OR IS_GNU)
-        add_compile_options(-fsanitize=undefined)
-        add_link_options(-fsanitize=undefined)
-    else()
-        message(FATAL_ERROR "Unsupported compiler for UBsan mode")
-    endif()
-endif()
-
-if(CCACHE_ENABLED)
-    find_program(CCACHE ccache)
-    if(CCACHE)
-        message(STATUS "Enabling ccache support")
-        set(CMAKE_C_COMPILER_LAUNCHER ${CCACHE})
-        set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE})
-        if(CUDA_ENABLED)
-            set(CMAKE_CUDA_COMPILER_LAUNCHER ${CCACHE})
-        endif()
-    else()
-        message(STATUS "Disabling ccache support")
-    endif()
-else()
-    message(STATUS "Disabling ccache support")
+if(CCACHE_ENABLED AND CCACHE AND CUDA_ENABLED)
+    set(CMAKE_CUDA_COMPILER_LAUNCHER ${CCACHE})
 endif()
 
 if(PROFILING_ENABLED)
@@ -333,8 +324,11 @@ endif()
 # Generate source groups for Visual Studio, XCode, etc.
 ################################################################################
 
+COLMAP_ADD_SOURCE_DIR(src/colmap/calibration CALIBRATION_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/controllers CONTROLLERS_SRCS *.h *.cc)
-COLMAP_ADD_SOURCE_DIR(src/colmap/colmapkit COLMAPKIT_SRCS *.h *.cc)
+if(COLMAPKIT_ENABLED)
+    COLMAP_ADD_SOURCE_DIR(src/colmap/colmapkit COLMAPKIT_SRCS *.h *.cc)
+endif()
 COLMAP_ADD_SOURCE_DIR(src/colmap/estimators ESTIMATORS_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/estimators/cost_functions ESTIMATORS_COST_FUNCTIONS_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/estimators/solvers ESTIMATORS_SOLVERS_SRCS *.h *.cc)
@@ -342,6 +336,7 @@ COLMAP_ADD_SOURCE_DIR(src/colmap/exe EXE_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/feature FEATURE_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/geometry GEOMETRY_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/image IMAGE_SRCS *.h *.cc)
+COLMAP_ADD_SOURCE_DIR(src/colmap/inertial INERTIAL_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/math MATH_SRCS *.h *.cc)
 if(MVS_ENABLED)
     COLMAP_ADD_SOURCE_DIR(src/colmap/mvs MVS_SRCS *.h *.cc *.cu)
@@ -350,6 +345,7 @@ COLMAP_ADD_SOURCE_DIR(src/colmap/optim OPTIM_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/retrieval RETRIEVAL_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/scene SCENE_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/sensor SENSOR_SRCS *.h *.cc)
+COLMAP_ADD_SOURCE_DIR(src/colmap/sensor/models SENSOR_MODELS_SRCS *.h)
 COLMAP_ADD_SOURCE_DIR(src/colmap/sfm SFM_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/tools TOOLS_SRCS *.h *.cc)
 COLMAP_ADD_SOURCE_DIR(src/colmap/ui UI_SRCS *.h *.cc)
@@ -367,6 +363,7 @@ COLMAP_ADD_SOURCE_DIR(src/thirdparty/VLFeat THIRDPARTY_VLFEAT_SRCS *.h *.c *.tc)
 # intellisense can't find any of the included files).
 if(ALL_SOURCE_TARGET)
     set(ALL_SRCS
+        ${CALIBRATION_SRCS}
         ${CONTROLLERS_SRCS}
         ${COLMAPKIT_SRCS}
         ${ESTIMATORS_SRCS}
@@ -376,11 +373,13 @@ if(ALL_SOURCE_TARGET)
         ${FEATURE_SRCS}
         ${GEOMETRY_SRCS}
         ${IMAGE_SRCS}
+        ${INERTIAL_SRCS}
         ${MATH_SRCS}
         ${OPTIM_SRCS}
         ${RETRIEVAL_SRCS}
         ${SCENE_SRCS}
         ${SENSOR_SRCS}
+        ${SENSOR_MODELS_SRCS}
         ${SFM_SRCS}
         ${TOOLS_SRCS}
         ${UI_SRCS}
@@ -420,13 +419,19 @@ endif()
 
 # Install batch scripts under Windows.
 if(IS_MSVC)
-    install(FILES "scripts/shell/COLMAP.bat" "scripts/shell/RUN_TESTS.bat"
+    install(FILES "scripts/shell/colmap.bat"
+            RENAME "COLMAP.bat"
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                        GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+            DESTINATION "/")
+    install(FILES "scripts/shell/run_tests.bat"
+            RENAME "RUN_TESTS.bat"
             PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
                         GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
             DESTINATION "/")
 endif()
 
-# Install application meny entry and icon under Linux/Unix.
+# Install application menu entry and icon under Linux/Unix.
 if(UNIX AND NOT APPLE)
     install(FILES "doc/COLMAP.desktop" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/applications")
     # Install the app icon so the desktop entry's "Icon=colmap" resolves.
@@ -446,8 +451,8 @@ endif()
 
 set(COLMAP_EXPORT_LIBS
     # Internal.
+    colmap_calibration
     colmap_controllers
-    colmap_colmapkit
     colmap_estimators
     colmap_estimators_cost_functions
     colmap_estimators_solvers
@@ -456,6 +461,7 @@ set(COLMAP_EXPORT_LIBS
     colmap_feature
     colmap_geometry
     colmap_image
+    colmap_inertial
     colmap_math
     colmap_optim
     colmap_retrieval
@@ -470,6 +476,9 @@ set(COLMAP_EXPORT_LIBS
 )
 if(MVS_ENABLED)
     list(APPEND COLMAP_EXPORT_LIBS colmap_mvs)
+endif()
+if(ONNX_ENABLED)
+    list(APPEND COLMAP_EXPORT_LIBS colmap_onnx_util)
 endif()
 if(LSD_ENABLED)
     list(APPEND COLMAP_EXPORT_LIBS
@@ -495,6 +504,9 @@ if(GPU_ENABLED)
          colmap_sift_gpu
     )
 endif()
+if(COLMAPKIT_ENABLED)
+    list(APPEND COLMAP_EXPORT_LIBS colmap_colmapkit)
+endif()
 if(SIFT_METAL_ENABLED)
     list(APPEND COLMAP_EXPORT_LIBS
          colmap_sift_metal
@@ -506,7 +518,7 @@ endif()
 if(FETCH_FAISS)
     list(APPEND COLMAP_EXPORT_LIBS faiss)
 endif()
-if(CASPAR_ENABLED)
+if(CASPAR_ENABLED AND CUDA_ENABLED)
     list(APPEND COLMAP_EXPORT_LIBS caspar_lib_core)
 endif()
 
@@ -517,12 +529,13 @@ target_include_directories(
     colmap
     INTERFACE
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
 
 install(
     TARGETS colmap ${COLMAP_EXPORT_LIBS}
     EXPORT colmap-targets
-    LIBRARY DESTINATION thirdparty/)
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 # Generate config and version.
 include(CMakePackageConfigHelpers)
@@ -547,6 +560,9 @@ install(
 
 # Install header files.
 install(
+    FILES "${CMAKE_CURRENT_BINARY_DIR}/include/colmap/util/caspar_config.h"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/colmap/util)
+install(
     DIRECTORY src/colmap
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     FILES_MATCHING PATTERN "*.h")
@@ -559,7 +575,7 @@ install(
 
 # Only ship the active Caspar precision tree (avoids bundling unused kernel
 # headers and the inactive precision when CASPAR_ENABLED is off).
-if(CASPAR_ENABLED)
+if(CASPAR_ENABLED AND CUDA_ENABLED)
     if(CASPAR_USE_DOUBLE)
         set(_caspar_install_precision "f64")
     else()
